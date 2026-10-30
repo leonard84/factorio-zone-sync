@@ -62,17 +62,29 @@ def discover(folder):
     missing = [name for name, mods in found.items() if not mods]
     if missing:
         raise ValueError("Missing ZIP archives for enabled mods: " + ", ".join(missing))
-    return [max(mods, key=lambda m: version_key(m.version)) for mods in found.values()]
+    mods = [max(mods, key=lambda m: version_key(m.version)) for mods in found.values()]
+    settings = folder / "mod-settings.dat"
+    if settings.exists():
+        mods.append(Mod("mod-settings.dat", "3.14.15", "mod-settings.dat", settings))
+    return mods
 
 
 def prepare(folder, output, strip=True):
-    mods = discover(folder)
+    return [prepare_mod(mod, output, strip) for mod in discover(folder)]
+
+
+def prepare_mod(mod, output, strip=True):
+    """Prepare one upload from its original ZIP or startup settings file."""
     output.mkdir(parents=True, exist_ok=True)
-    prepared = []
-    for mod in mods:
-        target = output / mod.path.name
-        if target.resolve() == mod.path.resolve() or target.exists():
-            raise ValueError(f"Refusing to overwrite {target}")
+    settings = mod.name == "mod-settings.dat"
+    target = output / ("mod-settings.zip" if settings else mod.path.name)
+    if target.resolve() == mod.path.resolve() or target.exists():
+        raise ValueError(f"Refusing to overwrite {target}")
+    if settings:
+        with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.write(mod.path, "mod-settings.dat")
+            archive.writestr("info.json", json.dumps({"name": mod.name, "version": mod.version, "title": mod.title, "description": "Startup settings prepared by factorio-zone-sync"}))
+    else:
         with zipfile.ZipFile(mod.path) as src, zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as dst:
             for entry in src.infolist():
                 path = Path(entry.filename)
@@ -80,20 +92,9 @@ def prepare(folder, output, strip=True):
                     continue
                 with src.open(entry) as reader, dst.open(entry, "w") as writer:
                     shutil.copyfileobj(reader, writer)
-        prepared.append(Mod(mod.name, mod.version, mod.title, target))
-    settings = folder / "mod-settings.dat"
-    if settings.exists():
-        target = output / "mod-settings.zip"
-        if target.exists():
-            raise ValueError(f"Refusing to overwrite {target}")
-        with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as archive:
-            archive.write(settings, "mod-settings.dat")
-            archive.writestr("info.json", json.dumps({"name": "mod-settings.dat", "version": "3.14.15", "title": "mod-settings.dat", "description": "Startup settings prepared by factorio-zone-sync"}))
-        prepared.append(Mod("mod-settings.dat", "3.14.15", "mod-settings.dat", target))
-    for mod in prepared:
-        if mod.path.stat().st_size >= LIMIT:
-            raise ValueError(f"{mod.path.name} exceeds the site's upload limit (must be under 256 MiB)")
-    return prepared
+    if target.stat().st_size >= LIMIT:
+        raise ValueError(f"{target.name} exceeds the site's upload limit (must be under 256 MiB)")
+    return Mod(mod.name, mod.version, mod.title, target)
 
 
 def plan(mods, remote, prune=False, refresh=False):
@@ -236,42 +237,81 @@ class Client:
         await self.wait(lambda: self.generation > before)
 
 
+STATUS = {"upload": "📦", "enable": "✅", "disable": "⏸️", "delete": "🗑️"}
+
+
+def report_summary(remote, counts, mode):
+    active = sum(mod["enabled"] for mod in remote)
+    upload_label = "to upload" if mode == "preview" else "uploaded"
+    delete_label = "to delete" if mode == "preview" else "deleted"
+    print(f"Summary ({mode}): remote mods: {len(remote)} | active mods: {active} | "
+          f"{upload_label}: {counts['upload']} | changes: {counts['enable'] + counts['disable']} "
+          f"(enable: {counts['enable']}, disable: {counts['disable']}) | {delete_label}: {counts['delete']}")
+
+
 async def synchronize(args, mods, token):
     async with Client(token, args.timeout) as client:
         if args.command == "list":
             for mod in client.mods:
-                print(f"{'enabled ' if mod['enabled'] else 'disabled'} {mod['text']}")
+                print(f"{'✅ enabled ' if mod['enabled'] else '⏸️ disabled'} {mod['text']}")
+            report_summary(client.mods, dict.fromkeys(STATUS, 0), "current")
             return
         actions = plan(mods, client.mods, args.prune, args.refresh)
-        for action, item in actions:
-            print(f"{action:7} {item.label if isinstance(item, Mod) else item['text']}")
-        if not actions:
-            print("Mods are already synchronized.")
+        print("Applying changes:" if args.apply and actions else "Sync preview:" if actions else "✅ Mods are already synchronized.")
+        if not args.apply:
+            for action, item in actions:
+                print(f"{STATUS[action]} {action:7} {item.label if isinstance(item, Mod) else item['text']}")
         if not args.apply:
             print("Preview only. Use --apply to perform these changes.")
+            report_summary(client.mods, {action: sum(a == action for a, _ in actions) for action in STATUS}, "preview")
             return
-        for action, item in actions:
-            if action == "upload":
-                await client.mutate("/api/mod/upload", {}, item.path)
-                matches = [m for m in client.mods if m["text"] == item.label]
-                if len(matches) != 1:
-                    raise RuntimeError(f"Cannot verify uploaded mod: {item.label}")
-                if not matches[0]["enabled"]:
-                    await client.mutate("/api/mod/toggle", {"modId": matches[0]["id"], "enabled": "true"})
-            else:
-                # Resolve IDs again because an upload may replace the remote record.
-                matches = [m for m in client.mods if m["text"] == item["text"]]
-                if len(matches) != 1:
-                    raise RuntimeError("Remote mods changed during synchronization; rerun to re-plan")
-                fields = {"modId": matches[0]["id"]}
-                if action != "delete":
-                    fields["enabled"] = "true" if action == "enable" else "false"
-                await client.mutate("/api/mod/delete" if action == "delete" else "/api/mod/toggle", fields)
-        expected = {m.label for m in mods}
-        enabled = {m["text"] for m in client.mods if m["enabled"]}
-        if enabled != expected or (args.prune and {m["text"] for m in client.mods} != expected):
-            raise RuntimeError("Final remote state differs from the plan; rerun to re-plan")
-        print("Synchronization complete.")
+        counts = dict.fromkeys(STATUS, 0)
+        complete = False
+        try:
+            await apply_actions(args, client, actions, counts)
+            expected = {m.label for m in mods}
+            enabled = {m["text"] for m in client.mods if m["enabled"]}
+            if enabled != expected or (args.prune and {m["text"] for m in client.mods} != expected):
+                raise RuntimeError("Final remote state differs from the plan; rerun to re-plan")
+            complete = True
+            if actions:
+                print("✅ Synchronization complete.")
+        finally:
+            if not complete:
+                print("⚠️ Synchronization incomplete; counts reflect confirmed operations and the last received remote state.")
+            report_summary(client.mods, counts, "applied" if complete else "incomplete")
+
+
+async def apply_actions(args, client, actions, counts):
+    for action, item in actions:
+        if action == "upload":
+            if client.failure or client.lifecycle != "idle":
+                raise RuntimeError("Server must be idle before changing mods")
+            with tempfile.TemporaryDirectory(prefix="factorio-zone-sync-") as temporary:
+                prepared = await asyncio.to_thread(prepare_mod, item, Path(temporary), not args.keep_assets)
+                await client.mutate("/api/mod/upload", {}, prepared.path)
+            matches = [m for m in client.mods if m["text"] == item.label]
+            if len(matches) != 1:
+                raise RuntimeError(f"Cannot verify uploaded mod: {item.label}")
+            counts["upload"] += 1
+            print(f"📦 uploaded {item.label}")
+            if not matches[0]["enabled"]:
+                await client.mutate("/api/mod/toggle", {"modId": matches[0]["id"], "enabled": "true"})
+                counts["enable"] += 1
+                print(f"✅ enabled {item.label}")
+        else:
+            # Resolve IDs again because an upload may replace the remote record.
+            matches = [m for m in client.mods if m["text"] == item["text"]]
+            if len(matches) != 1:
+                raise RuntimeError("Remote mods changed during synchronization; rerun to re-plan")
+            fields = {"modId": matches[0]["id"]}
+            if action != "delete":
+                if matches[0]["enabled"] == (action == "enable"):
+                    continue
+                fields["enabled"] = "true" if action == "enable" else "false"
+            await client.mutate("/api/mod/delete" if action == "delete" else "/api/mod/toggle", fields)
+            counts[action] += 1
+            print(f"{STATUS[action]} {action}d {item['text']}")
 
 
 def default_mods():
@@ -283,6 +323,8 @@ def default_mods():
 
 
 def main(argv=None):
+    if hasattr(sys.stdout, "reconfigure") and not sys.stdout.isatty():
+        sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     for command in ("prepare", "list", "sync"):
@@ -309,9 +351,8 @@ def main(argv=None):
             token = os.environ.get("FACTORIO_ZONE_USER_TOKEN") or getpass.getpass("Factorio Zone userToken: ")
             if not token.strip():
                 raise ValueError("A userToken is required")
-            with tempfile.TemporaryDirectory(prefix="factorio-zone-sync-") as temporary:
-                mods = prepare(args.mods_dir, Path(temporary), not args.keep_assets) if args.command == "sync" else []
-                asyncio.run(synchronize(args, mods, token.strip()))
+            mods = discover(args.mods_dir) if args.command == "sync" else []
+            asyncio.run(synchronize(args, mods, token.strip()))
     except (Exception, KeyboardInterrupt) as error:
         # Never print arbitrary network exceptions: they can contain credentials.
         message = str(error) if isinstance(error, (ValueError, RuntimeError)) else type(error).__name__

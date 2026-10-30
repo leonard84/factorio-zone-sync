@@ -16,10 +16,22 @@ there is no need to activate the environment manually.
 
 `sync` previews changes by default. `--apply` uploads missing mods, enables the
 local enabled set, and disables other remote mods. Stop the server before applying.
+Previews read local mod metadata without preparing ZIPs. With `--apply`, each
+archive is prepared only when its upload is needed; matching mods are skipped
+unless `--refresh` is set. Startup settings are still uploaded on every applied sync.
 The CLI never starts or stops your server. Use `--prune --apply` to delete other
 remote mods instead of disabling them. Uploads happen before disabling/deleting
 older mods. Operations are sequential and stop at the first error; changes already
 completed are not rolled back. Rerun the preview after a failure.
+
+Output uses 📦 for uploads, ✅ for enabled mods, ⏸️ for disabled mods, and 🗑️
+for deletions. The bottom summary shows remote mods and active (remote enabled)
+mods, uploads, enable/disable changes, and separate deletions. Preview counts
+describe planned actions against the current remote state; applied counts describe
+completed operations and the resulting state. Settings count as one remote mod
+and one upload. An incomplete run reports confirmed operations and the last
+received remote state. Uploads that automatically enable a mod do not count as
+an additional enable operation; any explicit enable request does.
 
 ## Authentication
 
@@ -64,11 +76,15 @@ on Linux. `--timeout` sets the network/event timeout in seconds (default 60).
   Original files remain untouched. `--keep-assets` preserves all archive entries.
 - Packages `mod-settings.dat` with the same synthetic metadata as the PowerShell
   script, if present. Settings are uploaded on every sync since their version is fixed.
-- Rejects prepared files at or above the site's 256 MiB upload limit.
+- Rejects prepared files at or above the site's 256 MiB upload limit. Preview
+  does not calculate stripped sizes; this check happens during preparation.
 - Matches the remote `text` field against `info.json` title + version. The reference
   frontend exposes no content hashes or internal mod names. Same-version content
   changes require `--refresh`; ambiguous matching titles fail instead of guessing.
-- Sync uses a temporary directory, removed on exit. `prepare` refuses to overwrite
+- Sync prepares one upload at a time in a temporary directory, removed after that
+  upload (including on failure). Preparation runs in a worker thread so the
+  WebSocket session can keep receiving events. `prepare` still prepares all
+  selected mods and refuses to overwrite
   output archives; use a fresh output directory for each run.
 
 ## Validation and limitations

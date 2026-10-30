@@ -3,8 +3,9 @@ import io
 import json
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 import zipfile
 
 import factorio_zone_sync as app
@@ -75,6 +76,18 @@ class PreparationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "overwrite"):
             app.prepare(self.mods, self.mods)
 
+    def test_cli_preview_only_discovers_metadata(self):
+        source = self.archive("1.0.0")
+        (self.mods / "mod-settings.dat").write_bytes(b"settings")
+        with patch.dict("os.environ", {"FACTORIO_ZONE_USER_TOKEN": "test"}), \
+                patch.object(app, "synchronize", new_callable=AsyncMock) as sync, \
+                patch.object(app, "prepare_mod") as prepare, \
+                patch.object(app.tempfile, "TemporaryDirectory") as temporary:
+            self.assertEqual(app.main(["sync", "--mods-dir", str(self.mods)]), 0)
+        prepare.assert_not_called()
+        temporary.assert_not_called()
+        self.assertEqual([m.path for m in sync.call_args.args[1]], [source, self.mods / "mod-settings.dat"])
+
 
 class PlanningTests(unittest.TestCase):
     def setUp(self):
@@ -98,6 +111,124 @@ class PlanningTests(unittest.TestCase):
     def test_ambiguous_remote_fails(self):
         with self.assertRaisesRegex(ValueError, "Ambiguous"):
             app.plan([self.local], [self.remote, {**self.remote, "id": 8}])
+
+
+class LazySyncTests(unittest.IsolatedAsyncioTestCase):
+    async def run_sync(self, *, apply=True, refresh=False, matched=True, enabled=True,
+                       settings=False, fail_upload=False, keep_assets=False, lifecycle="idle"):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "example_1.0.0.zip"
+            with zipfile.ZipFile(source, "w") as archive:
+                archive.writestr("example_1.0.0/info.json", '{"name":"example","version":"1.0.0","title":"Example"}')
+                archive.writestr("example_1.0.0/icon.png", b"image")
+            mods = [app.Mod("example", "1.0.0", "Example", source)]
+            if settings:
+                path = root / "mod-settings.dat"
+                path.write_bytes(b"settings")
+                mods.append(app.Mod("mod-settings.dat", "3.14.15", "mod-settings.dat", path))
+            remote = [{"id": i, "text": m.label, "enabled": enabled} for i, m in enumerate(mods)] if matched else []
+            client = AsyncMock()
+            client.__aenter__.return_value = client
+            client.mods, client.failure, client.lifecycle = remote, None, lifecycle
+            uploaded = []
+
+            async def mutate(endpoint, fields, file=None):
+                if endpoint.endswith("upload"):
+                    self.assertTrue(file.exists())
+                    self.assertNotEqual(file, source)
+                    with zipfile.ZipFile(file) as archive:
+                        uploaded.append((file, archive.namelist()))
+                        info_path = next(n for n in archive.namelist() if n.endswith("info.json"))
+                        info = json.loads(archive.read(info_path))
+                    if fail_upload:
+                        raise RuntimeError("Upload failed")
+                    label = f"{info['title']} {info['version']}"
+                    client.mods = [m for m in client.mods if m["text"] != label]
+                    client.mods.append({"id": len(client.mods), "text": label, "enabled": True})
+                elif endpoint.endswith("toggle"):
+                    next(m for m in client.mods if m["id"] == fields["modId"])["enabled"] = fields["enabled"] == "true"
+
+            client.mutate.side_effect = mutate
+            args = SimpleNamespace(command="sync", timeout=1, prune=False, refresh=refresh,
+                                   apply=apply, keep_assets=keep_assets)
+            with patch.object(app, "Client", return_value=client), \
+                    patch.object(app, "prepare_mod", wraps=app.prepare_mod) as prepare, \
+                    patch.object(app.tempfile, "TemporaryDirectory", wraps=tempfile.TemporaryDirectory) as temporary, \
+                    patch("sys.stdout", new_callable=io.StringIO) as output:
+                if fail_upload or (not matched and lifecycle != "idle"):
+                    with self.assertRaises(RuntimeError):
+                        await app.synchronize(args, mods, "test")
+                else:
+                    await app.synchronize(args, mods, "test")
+                self.output = output.getvalue()
+            for path, _ in uploaded:
+                self.assertFalse(path.parent.exists(), "Upload temporary directory was not removed")
+            self.assertTrue(source.exists())
+            return prepare.call_count, temporary.call_count, uploaded
+
+    async def test_preview_never_prepares_missing_mods_or_settings(self):
+        self.assertEqual(await self.run_sync(apply=False, matched=False, settings=True), (0, 0, []))
+        self.assertIn("📦 upload", self.output)
+        self.assertTrue(self.output.endswith("Summary (preview): remote mods: 0 | active mods: 0 | to upload: 2 | changes: 0 (enable: 0, disable: 0) | to delete: 0\n"))
+
+    async def test_matching_mods_need_no_preparation(self):
+        self.assertEqual(await self.run_sync(), (0, 0, []))
+
+    async def test_enable_only_needs_no_preparation(self):
+        self.assertEqual(await self.run_sync(enabled=False), (0, 0, []))
+        self.assertIn("✅ enabled Example 1.0.0", self.output)
+        self.assertIn("remote mods: 1 | active mods: 1 | uploaded: 0 | changes: 1 (enable: 1, disable: 0)", self.output)
+
+    async def test_missing_mod_is_prepared_and_stripped(self):
+        prepared, temporary, uploads = await self.run_sync(matched=False)
+        self.assertEqual((prepared, temporary), (1, 1))
+        self.assertEqual(uploads[0][1], ["example_1.0.0/info.json"])
+        self.assertIn("📦 uploaded Example 1.0.0", self.output)
+        self.assertIn("remote mods: 1 | active mods: 1 | uploaded: 1 | changes: 0", self.output)
+
+    async def test_refresh_prepares_matching_mod_and_honors_keep_assets(self):
+        prepared, _, uploads = await self.run_sync(refresh=True, keep_assets=True)
+        self.assertEqual(prepared, 1)
+        self.assertIn("example_1.0.0/icon.png", uploads[0][1])
+
+    async def test_only_settings_prepared_when_mod_matches(self):
+        prepared, _, uploads = await self.run_sync(settings=True)
+        self.assertEqual(prepared, 1)
+        self.assertEqual(set(uploads[0][1]), {"info.json", "mod-settings.dat"})
+
+    async def test_upload_failure_cleans_temporary_archive(self):
+        prepared, _, uploads = await self.run_sync(matched=False, fail_upload=True)
+        self.assertEqual(prepared, 1)
+        self.assertEqual(len(uploads), 1)
+        self.assertIn("Summary (incomplete): remote mods: 0 | active mods: 0 | uploaded: 0", self.output)
+        self.assertNotIn("Synchronization complete.", self.output)
+
+    async def test_refresh_enabled_by_upload_does_not_toggle_twice(self):
+        await self.run_sync(refresh=True, enabled=False)
+        self.assertIn("uploaded: 1 | changes: 0", self.output)
+
+    async def test_mixed_preview_and_prune_counts(self):
+        mods = [app.Mod("a", "1.0.0", "A", Path("unused")), app.Mod("b", "1.0.0", "B", Path("unused"))]
+        client = AsyncMock()
+        client.__aenter__.return_value = client
+        client.mods = [{"id": 1, "text": "A 1.0.0", "enabled": False},
+                       {"id": 2, "text": "Old 1.0.0", "enabled": True}]
+        for prune in (False, True):
+            with self.subTest(prune=prune), patch.object(app, "Client", return_value=client), patch("sys.stdout", new_callable=io.StringIO) as output:
+                args = SimpleNamespace(command="sync", timeout=1, prune=prune, refresh=False, apply=False)
+                await app.synchronize(args, mods, "test")
+                if prune:
+                    self.assertIn("🗑️ delete", output.getvalue())
+                    self.assertIn("changes: 1 (enable: 1, disable: 0) | to delete: 1", output.getvalue())
+                else:
+                    self.assertIn("⏸️ disable", output.getvalue())
+                    self.assertIn("changes: 2 (enable: 1, disable: 1) | to delete: 0", output.getvalue())
+                self.assertIn("remote mods: 2 | active mods: 1 | to upload: 1", output.getvalue())
+        client.mutate.assert_not_called()
+
+    async def test_running_server_does_not_prepare_uploads(self):
+        self.assertEqual(await self.run_sync(matched=False, lifecycle="running"), (0, 0, []))
 
 
 class ProtocolTests(unittest.IsolatedAsyncioTestCase):
