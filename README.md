@@ -1,0 +1,95 @@
+# factorio-zone-sync
+
+A Python 3.11+ CLI to prepare and synchronize local Factorio mods with
+[Factorio Zone](https://factorio.zone/). Uses the protocol in `reference/`,
+including the WebSocket visit handshake and frontend revision 4.
+
+```powershell
+uv sync --locked
+uv run factorio-zone-sync sync
+uv run factorio-zone-sync sync --apply
+```
+
+Run these commands from the project directory with `uv` installed. `uv` manages
+the `.venv` environment and installs the versions recorded in `uv.lock`;
+there is no need to activate the environment manually.
+
+`sync` previews changes by default. `--apply` uploads missing mods, enables the
+local enabled set, and disables other remote mods. Stop the server before applying.
+The CLI never starts or stops your server. Use `--prune --apply` to delete other
+remote mods instead of disabling them. Uploads happen before disabling/deleting
+older mods. Operations are sequential and stop at the first error; changes already
+completed are not rolled back. Rerun the preview after a failure.
+
+## Authentication
+
+Open Factorio Zone in the browser profile holding your server, open developer
+tools, and find `userToken` under Application/Storage → Local Storage →
+`https://factorio.zone`. Paste its value at the CLI's hidden prompt.
+Alternatively, supply the `FACTORIO_ZONE_USER_TOKEN` environment variable.
+The CLI does not store the token or accept it as a command-line argument.
+Treat the token as a password: it grants access to your Factorio Zone account.
+
+## Commands
+
+```powershell
+# List remote mods (no local mods required)
+uv run factorio-zone-sync list
+
+# Choose another Factorio mods directory
+uv run factorio-zone-sync sync --mods-dir 'D:\Games\Factorio\mods'
+
+# Re-upload even when the remote title/version matches
+uv run factorio-zone-sync sync --refresh --apply
+
+# Prepare ZIPs for manual upload without logging in
+uv run factorio-zone-sync prepare --output .\out
+
+# Retain graphics/audio instead of stripping them
+uv run factorio-zone-sync prepare --keep-assets --output .\full-mods
+```
+
+The default mods directory is `%APPDATA%\Factorio\mods` on Windows,
+`~/Library/Application Support/factorio/mods` on macOS, and `~/.factorio/mods`
+on Linux. `--timeout` sets the network/event timeout in seconds (default 60).
+
+## Preparation and matching
+
+- Reads enabled entries from `mod-list.json`, honors explicit version pins,
+  and otherwise picks the highest numeric installed version. Disabled mods are omitted.
+- Supports ZIP mods; an enabled unpacked mod without a matching ZIP is reported
+  as missing. Base and bundled DLC mods are excluded from uploads. Select DLC
+  options on the website: the frontend sends those separately when starting a server.
+- Strips PNG/JPG/JPEG/WAV/OGG files and `.git` entries, following `prepare-mods.ps1`.
+  Original files remain untouched. `--keep-assets` preserves all archive entries.
+- Packages `mod-settings.dat` with the same synthetic metadata as the PowerShell
+  script, if present. Settings are uploaded on every sync since their version is fixed.
+- Rejects prepared files at or above the site's 256 MiB upload limit.
+- Matches the remote `text` field against `info.json` title + version. The reference
+  frontend exposes no content hashes or internal mod names. Same-version content
+  changes require `--refresh`; ambiguous matching titles fail instead of guessing.
+- Sync uses a temporary directory, removed on exit. `prepare` refuses to overwrite
+  output archives; use a fresh output directory for each run.
+
+## Validation and limitations
+
+```powershell
+uv run --locked python -m unittest discover -s tests -v
+```
+
+After changing dependencies in `pyproject.toml`, run `uv lock` and commit
+`uv.lock` alongside it. Use `uv lock --upgrade` to intentionally update locked
+versions. Build distribution archives with `uv build`.
+
+Tests cover ZIP preparation, selection, plans, and a simulated WebSocket session.
+No live authenticated server has been tested. In particular, replacing an existing
+version/settings archive depends on the service accepting another upload of that
+mod; if it rejects the upload, the CLI stops without deleting the original.
+The API is inferred from the bundled frontend and may change. Keep other browser
+sessions from modifying mods during a sync. Each mutation waits for a mod-list
+event, and the final enabled set is checked against the local selection.
+
+Archive rewriting streams individual entries, but HTTP upload buffers one prepared
+ZIP plus its multipart body in memory. Large uploads may need several hundred MiB
+of free memory. No 7-Zip installation is needed; the original `prepare-mods.ps1`
+is retained unchanged.

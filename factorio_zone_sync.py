@@ -1,0 +1,324 @@
+"""Factorio Zone client, based on the bundled reference frontend (revision 4)."""
+from __future__ import annotations
+
+import argparse
+import asyncio
+from dataclasses import dataclass
+import getpass
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sys
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+import zipfile
+
+BASE = "https://factorio.zone"
+LIMIT = 268435456
+BUILTINS = {"base", "space-age", "quality", "elevated-rails"}
+STRIPPED = {".png", ".jpg", ".jpeg", ".wav", ".ogg"}
+
+
+@dataclass
+class Mod:
+    name: str
+    version: str
+    title: str
+    path: Path
+
+    @property
+    def label(self):
+        return f"{self.title} {self.version}"
+
+
+def version_key(value):
+    if not re.fullmatch(r"\d+\.\d+\.\d+", value):
+        raise ValueError(f"Unsupported mod version: {value}")
+    return tuple(map(int, value.split(".")))
+
+
+def discover(folder):
+    entries = json.loads((folder / "mod-list.json").read_text(encoding="utf-8-sig"))["mods"]
+    wanted = {m["name"]: m.get("version") for m in entries if m["enabled"] and m["name"] not in BUILTINS}
+    found = {name: [] for name in wanted}
+    for path in sorted(folder.glob("*.zip")):
+        # Only inspect candidate archives, so unrelated ZIP files don't break discovery.
+        if not any(path.name.startswith(name + "_") for name in wanted):
+            continue
+        with zipfile.ZipFile(path) as archive:
+            infos = [n for n in archive.namelist() if n.endswith("/info.json") and n.count("/") == 1]
+            if len(infos) != 1:
+                raise ValueError(f"Expected one top-level mod info.json in {path.name}")
+            info = json.loads(archive.read(infos[0]).decode("utf-8-sig"))
+        name, version = info["name"], info["version"]
+        if name in wanted and (wanted[name] is None or wanted[name] == version):
+            version_key(version)
+            found[name].append(Mod(name, version, info.get("title", name), path))
+    missing = [name for name, mods in found.items() if not mods]
+    if missing:
+        raise ValueError("Missing ZIP archives for enabled mods: " + ", ".join(missing))
+    return [max(mods, key=lambda m: version_key(m.version)) for mods in found.values()]
+
+
+def prepare(folder, output, strip=True):
+    mods = discover(folder)
+    output.mkdir(parents=True, exist_ok=True)
+    prepared = []
+    for mod in mods:
+        target = output / mod.path.name
+        if target.resolve() == mod.path.resolve() or target.exists():
+            raise ValueError(f"Refusing to overwrite {target}")
+        with zipfile.ZipFile(mod.path) as src, zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as dst:
+            for entry in src.infolist():
+                path = Path(entry.filename)
+                if strip and (path.suffix.lower() in STRIPPED or ".git" in path.parts):
+                    continue
+                with src.open(entry) as reader, dst.open(entry, "w") as writer:
+                    shutil.copyfileobj(reader, writer)
+        prepared.append(Mod(mod.name, mod.version, mod.title, target))
+    settings = folder / "mod-settings.dat"
+    if settings.exists():
+        target = output / "mod-settings.zip"
+        if target.exists():
+            raise ValueError(f"Refusing to overwrite {target}")
+        with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.write(settings, "mod-settings.dat")
+            archive.writestr("info.json", json.dumps({"name": "mod-settings.dat", "version": "3.14.15", "title": "mod-settings.dat", "description": "Startup settings prepared by factorio-zone-sync"}))
+        prepared.append(Mod("mod-settings.dat", "3.14.15", "mod-settings.dat", target))
+    for mod in prepared:
+        if mod.path.stat().st_size >= LIMIT:
+            raise ValueError(f"{mod.path.name} exceeds the site's upload limit (must be under 256 MiB)")
+    return prepared
+
+
+def plan(mods, remote, prune=False, refresh=False):
+    labels = [mod.label for mod in mods]
+    if len(labels) != len(set(labels)):
+        raise ValueError("Local mods have ambiguous display titles and versions")
+    if any(not isinstance(m.get("text"), str) or not isinstance(m.get("enabled"), bool) or "id" not in m for m in remote):
+        raise ValueError("Unexpected remote mod schema")
+    actions = []
+    keep = set()
+    for mod in mods:
+        matches = [m for m in remote if m["text"] == mod.label]
+        if len(matches) > 1:
+            raise ValueError(f"Ambiguous remote mod: {mod.label}")
+        if matches:
+            match = matches[0]
+            keep.add(match["id"])
+            if refresh or mod.name == "mod-settings.dat":
+                actions.append(("upload", mod))
+            if not match["enabled"]:
+                actions.append(("enable", match))
+        else:
+            actions.append(("upload", mod))
+    for mod in remote:
+        if mod["id"] not in keep:
+            if prune:
+                actions.append(("delete", mod))
+            elif mod["enabled"]:
+                actions.append(("disable", mod))
+    return actions
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class Client:
+    def __init__(self, token, timeout=60):
+        self.token, self.timeout = token, timeout
+        self.secret = None
+        self.mods = None
+        self.lifecycle = None
+        self.condition = asyncio.Condition()
+        self.generation = 0
+        self.failure = None
+
+    def request(self, endpoint, fields, file=None):
+        fields = {**fields}
+        if self.secret:
+            fields["visitSecret"] = self.secret
+        if file is None:
+            body = urllib.parse.urlencode(fields).encode()
+            content_type = "application/x-www-form-urlencoded"
+        else:
+            boundary = uuid.uuid4().hex
+            fields["size"] = file.stat().st_size
+            body = b""
+            for key, value in fields.items():
+                body += f'--{boundary}\r\nContent-Disposition: form-data; name="{key}"\r\n\r\n{value}\r\n'.encode()
+            # A neutral filename avoids header injection from local filenames.
+            body += f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="mod.zip"\r\nContent-Type: application/zip\r\n\r\n'.encode()
+            body += file.read_bytes() + f"\r\n--{boundary}--\r\n".encode()
+            content_type = f"multipart/form-data; boundary={boundary}"
+        request = urllib.request.Request(BASE + endpoint, body, {"Content-Type": content_type})
+        try:
+            with urllib.request.build_opener(NoRedirect).open(request, timeout=self.timeout) as response:
+                result = json.load(response)
+        except urllib.error.HTTPError as error:
+            raise RuntimeError(f"{endpoint}: HTTP {error.code}") from None
+        except (urllib.error.URLError, TimeoutError, ValueError):
+            raise RuntimeError(f"{endpoint}: connection failed or invalid response") from None
+        if not isinstance(result, dict) or result.get("statusCode") not in (200, 202):
+            raise RuntimeError(f"{endpoint}: request rejected")
+        return result
+
+    async def receive(self):
+        try:
+            async for raw in self.socket:
+                message = json.loads(raw)
+                async with self.condition:
+                    kind = message.get("type")
+                    if kind == "visit":
+                        self.secret = message["secret"]
+                    elif kind == "mods":
+                        self.mods = message["mods"]
+                        self.generation += 1
+                    elif kind in {"idle", "starting", "running", "stopping"}:
+                        self.lifecycle = kind
+                    elif kind in {"reconnect", "reload", "error"}:
+                        raise RuntimeError("Server requested reconnection or reported an error; rerun to re-plan")
+                    self.condition.notify_all()
+            raise RuntimeError("Server closed the session; rerun to re-plan")
+        except Exception as error:
+            async with self.condition:
+                self.failure = error
+                self.condition.notify_all()
+
+    async def wait(self, predicate):
+        async with self.condition:
+            await asyncio.wait_for(self.condition.wait_for(lambda: self.failure or predicate()), self.timeout)
+            if self.failure:
+                raise RuntimeError("WebSocket session failed; rerun to re-plan") from None
+
+    async def keepalive(self):
+        while True:
+            await asyncio.sleep(30)
+            await self.socket.send("keepalive")
+
+    async def __aenter__(self):
+        try:
+            from websockets.asyncio.client import connect
+        except ImportError:
+            raise RuntimeError('Install dependencies first: uv sync --locked') from None
+        self.socket = await connect(BASE.replace("https:", "wss:") + "/ws", origin=BASE, open_timeout=self.timeout)
+        self.reader = asyncio.create_task(self.receive())
+        self.heartbeat = asyncio.create_task(self.keepalive())
+        try:
+            await self.wait(lambda: self.secret is not None)
+            result = await asyncio.to_thread(self.request, "/api/user/login", {"userToken": self.token, "revision": 4, "reconnected": "false"})
+            if result.get("allowed") is False or result.get("userToken") != self.token:
+                raise RuntimeError("Login rejected or returned a different userToken; copy the current browser token")
+            await self.wait(lambda: self.mods is not None and self.lifecycle is not None)
+            return self
+        except BaseException:
+            await self.__aexit__(None, None, None)
+            raise
+
+    async def __aexit__(self, *args):
+        self.reader.cancel()
+        self.heartbeat.cancel()
+        await asyncio.gather(self.reader, self.heartbeat, return_exceptions=True)
+        await self.socket.close()
+
+    async def mutate(self, endpoint, fields, file=None):
+        if self.failure or self.lifecycle != "idle":
+            raise RuntimeError("Server must be idle before changing mods")
+        before = self.generation
+        await asyncio.to_thread(self.request, endpoint, fields, file)
+        await self.wait(lambda: self.generation > before)
+
+
+async def synchronize(args, mods, token):
+    async with Client(token, args.timeout) as client:
+        if args.command == "list":
+            for mod in client.mods:
+                print(f"{'enabled ' if mod['enabled'] else 'disabled'} {mod['text']}")
+            return
+        actions = plan(mods, client.mods, args.prune, args.refresh)
+        for action, item in actions:
+            print(f"{action:7} {item.label if isinstance(item, Mod) else item['text']}")
+        if not actions:
+            print("Mods are already synchronized.")
+        if not args.apply:
+            print("Preview only. Use --apply to perform these changes.")
+            return
+        for action, item in actions:
+            if action == "upload":
+                await client.mutate("/api/mod/upload", {}, item.path)
+                matches = [m for m in client.mods if m["text"] == item.label]
+                if len(matches) != 1:
+                    raise RuntimeError(f"Cannot verify uploaded mod: {item.label}")
+                if not matches[0]["enabled"]:
+                    await client.mutate("/api/mod/toggle", {"modId": matches[0]["id"], "enabled": "true"})
+            else:
+                # Resolve IDs again because an upload may replace the remote record.
+                matches = [m for m in client.mods if m["text"] == item["text"]]
+                if len(matches) != 1:
+                    raise RuntimeError("Remote mods changed during synchronization; rerun to re-plan")
+                fields = {"modId": matches[0]["id"]}
+                if action != "delete":
+                    fields["enabled"] = "true" if action == "enable" else "false"
+                await client.mutate("/api/mod/delete" if action == "delete" else "/api/mod/toggle", fields)
+        expected = {m.label for m in mods}
+        enabled = {m["text"] for m in client.mods if m["enabled"]}
+        if enabled != expected or (args.prune and {m["text"] for m in client.mods} != expected):
+            raise RuntimeError("Final remote state differs from the plan; rerun to re-plan")
+        print("Synchronization complete.")
+
+
+def default_mods():
+    if sys.platform == "win32":
+        return Path(os.environ.get("APPDATA", Path.home() / "AppData/Roaming")) / "Factorio/mods"
+    if sys.platform == "darwin":
+        return Path.home() / "Library/Application Support/factorio/mods"
+    return Path.home() / ".factorio/mods"
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    for command in ("prepare", "list", "sync"):
+        child = sub.add_parser(command)
+        if command != "list":
+            child.add_argument("--mods-dir", type=Path, default=default_mods())
+            child.add_argument("--keep-assets", action="store_true")
+        if command == "prepare":
+            child.add_argument("--output", type=Path, default=Path("out"))
+        else:
+            child.add_argument("--timeout", type=float, default=60)
+        if command == "sync":
+            child.add_argument("--apply", action="store_true")
+            child.add_argument("--prune", action="store_true", help="Delete remote mods outside the local enabled set")
+            child.add_argument("--refresh", action="store_true", help="Re-upload matching versions too")
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "prepare":
+            for mod in prepare(args.mods_dir, args.output, not args.keep_assets):
+                print(f"{mod.path} ({mod.path.stat().st_size:,} bytes)")
+        else:
+            if args.timeout <= 0:
+                raise ValueError("--timeout must be positive")
+            token = os.environ.get("FACTORIO_ZONE_USER_TOKEN") or getpass.getpass("Factorio Zone userToken: ")
+            if not token.strip():
+                raise ValueError("A userToken is required")
+            with tempfile.TemporaryDirectory(prefix="factorio-zone-sync-") as temporary:
+                mods = prepare(args.mods_dir, Path(temporary), not args.keep_assets) if args.command == "sync" else []
+                asyncio.run(synchronize(args, mods, token.strip()))
+    except (Exception, KeyboardInterrupt) as error:
+        # Never print arbitrary network exceptions: they can contain credentials.
+        message = str(error) if isinstance(error, (ValueError, RuntimeError)) else type(error).__name__
+        print(f"Error: {message}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
