@@ -1,8 +1,10 @@
 # factorio-zone-sync
 
 A Python 3.11+ CLI to prepare and synchronize local Factorio mods with
-[Factorio Zone](https://factorio.zone/). Uses the protocol in `reference/`,
-including the WebSocket visit handshake and frontend revision 4.
+[Factorio Zone](https://factorio.zone/), and to upload and back up saves.
+
+This is an unofficial tool, not affiliated with Factorio Zone or Wube Software. It
+uses the same undocumented interface as the website, which may change at any time.
 
 ```powershell
 uv sync --locked
@@ -120,7 +122,8 @@ checked before the file gets its final name. Stop the server before downloading.
 
 The default mods directory is `%APPDATA%\Factorio\mods` on Windows,
 `~/Library/Application Support/factorio/mods` on macOS, and `~/.factorio/mods`
-on Linux. `--timeout` sets the network/event timeout in seconds (default 60).
+on Linux. `--timeout` sets how long to wait for the network or the site without progress,
+in seconds (default 60). Uploads may take longer in total while data keeps flowing.
 
 ## Preparation and matching
 
@@ -129,17 +132,16 @@ on Linux. `--timeout` sets the network/event timeout in seconds (default 60).
 - Supports ZIP mods; an enabled unpacked mod without a matching ZIP is reported
   as missing. Base and bundled DLC mods are excluded from uploads. Select DLC
   options on the website: the frontend sends those separately when starting a server.
-- Strips PNG/JPG/JPEG/WAV/OGG files and `.git` entries, following `prepare-mods.ps1`.
+- Strips PNG/JPG/JPEG/WAV/OGG files and `.git` entries to reduce the upload size.
   Original files remain untouched. `--keep-assets` preserves all archive entries.
-- Packages `mod-settings.dat` with the same synthetic metadata as the PowerShell
-  script, if present, except that the version is a fingerprint of the file's content
-  instead of `3.14.15`. The site shows the version, so sync can skip
+- Packages `mod-settings.dat`, if present, as a mod with generated metadata. Its version
+  is a fingerprint of the file's content. The site shows the version, so sync can skip
   unchanged settings. Changes made to the settings on the server are not detected;
   use `--refresh` to upload the local settings anyway.
 - Rejects prepared files at or above the site's 256 MiB upload limit. Preview
   does not calculate stripped sizes; this check happens during preparation.
-- Matches the remote `text` field against `info.json` title + version. The reference
-  frontend exposes no content hashes or internal mod names. Same-version content
+- Matches the remote `text` field against `info.json` title + version. The site
+  exposes no content hashes or internal mod names. Same-version content
   changes require `--refresh`. If several remote copies match, the newest is kept.
 - Uploading an existing title + version adds a second copy on the site. After a
   successful upload, sync disables the older copies, or deletes them with `--prune`.
@@ -166,13 +168,11 @@ Login, listing, mod and save uploads, save downloads and replacement, disabling,
 been used against the live service. Whether a server still loads startup settings uploaded with a fingerprint
 version has not been verified. If a mod upload is rejected, sync stops
 without disabling or deleting existing copies.
-The API is inferred from the bundled frontend and may change. Keep other browser
-sessions from modifying mods during a sync. Each upload waits for a
-mod-list event. The service sends none after toggles, so toggles and deletions rely
+The API is inferred from the website (frontend revision 4) and may change. Keep other browser
+sessions from modifying mods during a sync. Each upload waits until
+the new mod appears in the site's mod list. The service sends none after toggles, so toggles and deletions rely
 on its success response. After applying changes, the final enabled set is read through
 a fresh login and checked against the local selection.
 
-Archive rewriting streams individual entries, but HTTP upload buffers one prepared
-ZIP plus its multipart body in memory. Large uploads may need several hundred MiB
-of free memory. No 7-Zip installation is needed; the original `prepare-mods.ps1`
-is retained unchanged.
+Archives are rewritten and uploaded in small blocks, so large mods and saves do not
+need much memory.

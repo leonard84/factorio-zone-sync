@@ -1,4 +1,4 @@
-"""Factorio Zone client, based on the bundled reference frontend (revision 4)."""
+"""Unofficial client to sync local Factorio mods, settings and saves with factorio.zone."""
 from __future__ import annotations
 
 import argparse
@@ -28,7 +28,7 @@ SAVE_LIMIT = 100663296  # Accounts that donated may upload saves up to LIMIT.
 BUILTINS = {"base", "space-age", "quality", "elevated-rails", "recycler"}
 STRIPPED = {".png", ".jpg", ".jpeg", ".wav", ".ogg"}
 SETTINGS = "mod-settings.dat"
-# Any version, including the fixed 3.14.15 from prepare-mods.ps1.
+# Any version, including the fixed 3.14.15 that other upload scripts use.
 SETTINGS_LABEL = re.compile(r"mod-settings\.dat \d+\.\d+\.\d+")
 
 
@@ -155,6 +155,22 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+class Unconfirmed(RuntimeError):
+    """The request may have taken effect, but no usable response arrived."""
+
+
+def upload_body(head, file, size, tail, block=65536):
+    """Yield the body in blocks, so the socket timeout covers each block, not the whole upload."""
+    yield head
+    while size:
+        data = file.read(min(block, size))
+        if not data:
+            raise ValueError("File shrank during the upload")
+        size -= len(data)
+        yield data
+    yield tail
+
+
 class Client:
     def __init__(self, token, timeout=60):
         self.token, self.timeout = token, timeout
@@ -165,7 +181,6 @@ class Client:
         self.donated = False
         self.lifecycle = None
         self.condition = asyncio.Condition()
-        self.generation = 0
         self.failure = None
 
     def request(self, endpoint, fields, file=None):
@@ -174,26 +189,33 @@ class Client:
             fields["visitSecret"] = self.secret
         if file is None:
             body = urllib.parse.urlencode(fields).encode()
-            content_type = "application/x-www-form-urlencoded"
-        else:
+            return self.send(endpoint, body, {"Content-Type": "application/x-www-form-urlencoded"})
+        with file.open("rb") as source:
+            size = fields["size"] = os.fstat(source.fileno()).st_size
             boundary = uuid.uuid4().hex
-            fields["size"] = file.stat().st_size
-            body = b""
+            head = b""
             for key, value in fields.items():
-                body += f'--{boundary}\r\nContent-Disposition: form-data; name="{key}"\r\n\r\n{value}\r\n'.encode()
+                head += f'--{boundary}\r\nContent-Disposition: form-data; name="{key}"\r\n\r\n{value}\r\n'.encode()
             # A neutral or sanitized filename avoids header injection from local filenames.
             filename = "mod.zip" if endpoint == "/api/mod/upload" else re.sub(r"[^A-Za-z0-9._-]", "_", file.name)
-            body += f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{filename}"\r\nContent-Type: application/zip\r\n\r\n'.encode()
-            body += file.read_bytes() + f"\r\n--{boundary}--\r\n".encode()
-            content_type = f"multipart/form-data; boundary={boundary}"
-        request = urllib.request.Request(BASE + endpoint, body, {"Content-Type": content_type})
+            head += f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{filename}"\r\nContent-Type: application/zip\r\n\r\n'.encode()
+            tail = f"\r\n--{boundary}--\r\n".encode()
+            return self.send(endpoint, upload_body(head, source, size, tail), {
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+                "Content-Length": str(len(head) + size + len(tail)),
+            })
+
+    def send(self, endpoint, body, headers):
+        request = urllib.request.Request(BASE + endpoint, body, headers)
         try:
             with urllib.request.build_opener(NoRedirect).open(request, timeout=self.timeout) as response:
                 result = json.load(response)
         except urllib.error.HTTPError as error:
-            raise RuntimeError(f"{endpoint}: HTTP {error.code}") from None
-        except (urllib.error.URLError, TimeoutError, ValueError):
-            raise RuntimeError(f"{endpoint}: connection failed or invalid response") from None
+            # A gateway error does not show whether the service handled the request.
+            kind = Unconfirmed if error.code >= 500 else RuntimeError
+            raise kind(f"{endpoint}: HTTP {error.code}") from None
+        except (OSError, http.client.HTTPException, ValueError):
+            raise Unconfirmed(f"{endpoint}: connection failed or invalid response") from None
         if not isinstance(result, dict) or result.get("statusCode") not in (200, 202):
             raise RuntimeError(f"{endpoint}: request rejected")
         return result
@@ -220,7 +242,6 @@ class Client:
                         self.secret = message["secret"]
                     elif kind == "mods":
                         self.mods = message["mods"]
-                        self.generation += 1
                     elif kind == "options" and message["name"] == "saves":
                         self.saves = message["options"]
                     elif kind == "slot":
@@ -238,12 +259,12 @@ class Client:
                 self.failure = error
                 self.condition.notify_all()
 
-    async def wait(self, predicate):
+    async def wait(self, predicate, timeout_message="Timed out waiting for Factorio Zone"):
         async with self.condition:
             try:
                 await asyncio.wait_for(self.condition.wait_for(lambda: self.failure or predicate()), self.timeout)
             except TimeoutError:
-                raise RuntimeError("Timed out waiting for Factorio Zone; rerun to re-plan") from None
+                raise RuntimeError(f"{timeout_message}; rerun to re-plan") from None
             if self.failure:
                 raise RuntimeError("WebSocket session failed; rerun to re-plan") from None
 
@@ -280,13 +301,10 @@ class Client:
     async def mutate(self, endpoint, fields, file=None):
         if self.failure or self.lifecycle != "idle":
             raise RuntimeError("Server must be idle before changing mods or saves")
-        before = self.generation
         await asyncio.to_thread(self.request, endpoint, fields, file)
-        if endpoint == "/api/mod/upload":
-            await self.wait(lambda: self.generation > before)
         # The service sends no mod list after toggles, so rely on its success
         # response. synchronize() verifies the result with a fresh login.
-        elif endpoint == "/api/mod/toggle":
+        if endpoint == "/api/mod/toggle":
             self.mods = [{**m, "enabled": fields["enabled"] == "true"} if m["id"] == fields["modId"] else m for m in self.mods]
         elif endpoint == "/api/mod/delete":
             self.mods = [m for m in self.mods if m["id"] != fields["modId"]]
@@ -349,7 +367,13 @@ async def apply_actions(args, client, actions, counts):
             with tempfile.TemporaryDirectory(prefix="factorio-zone-sync-") as temporary:
                 prepared = await asyncio.to_thread(prepare_mod, item, Path(temporary), not args.keep_assets)
                 await client.mutate("/api/mod/upload", {}, prepared.path)
-            matches = [m for m in client.mods if m["text"] == item.label and m["id"] not in existing]
+
+            def added():
+                return [m for m in client.mods if m["text"] == item.label and m["id"] not in existing]
+
+            # Other sessions can trigger mod lists too, so wait for the new record itself.
+            await client.wait(added, f"Cannot verify uploaded mod: {item.label} did not appear in the mod list")
+            matches = added()
             if len(matches) != 1:
                 raise RuntimeError(f"Cannot verify uploaded mod: {item.label}")
             counts["upload"] += 1
@@ -483,7 +507,12 @@ async def replace_save(args, path, token, confirmed):
         check_save_size(client, path)
         if (client.saves.get(args.slot), client.slots.get(args.slot)) != confirmed:
             raise RuntimeError(f"{args.slot} changed since you confirmed; nothing was deleted")
-        await client.mutate("/api/save/delete", {"save": args.slot})
+        try:
+            await client.mutate("/api/save/delete", {"save": args.slot})
+        except (Unconfirmed, asyncio.CancelledError):  # Ctrl+C cancels the task.
+            print(f"⚠️ The old save in {args.slot} may have been deleted, and nothing was uploaded. "
+                  "Check the slot with 'saves' before trying again.", file=sys.stderr)
+            raise
     try:
         async with Client(token, args.timeout) as fresh:
             await fresh.wait(lambda: fresh.saves is not None and slot_is_empty(fresh, args.slot))
@@ -696,7 +725,12 @@ def main(argv=None):
                 asyncio.run(synchronize(args, mods, token))
     except (Exception, KeyboardInterrupt) as error:
         # Never print arbitrary network exceptions: they can contain credentials.
-        message = str(error) if isinstance(error, (ValueError, RuntimeError)) else type(error).__name__
+        if isinstance(error, (ValueError, RuntimeError)):
+            message = str(error)
+        elif isinstance(error, OSError) and error.filename:  # A local file or directory
+            message = f"{error.strerror}: {error.filename}"
+        else:
+            message = type(error).__name__
         print(f"Error: {message}", file=sys.stderr)
         return 1
     return 0

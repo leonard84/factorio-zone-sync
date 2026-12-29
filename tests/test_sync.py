@@ -5,7 +5,10 @@ import json
 import os
 from pathlib import Path
 import sys
+import socket
 import tempfile
+import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
@@ -98,6 +101,11 @@ class PreparationTests(unittest.TestCase):
         self.archive("1.0.0")
         with self.assertRaisesRegex(ValueError, "overwrite"):
             app.prepare(self.mods, self.mods)
+
+    def test_missing_mod_list_is_named(self):
+        with patch.dict("os.environ", {"FACTORIO_ZONE_USER_TOKEN": "test"}), patch("sys.stderr", io.StringIO()) as err:
+            self.assertEqual(app.main(["sync", "--mods-dir", str(self.root / "none")]), 1)
+        self.assertIn("mod-list.json", err.getvalue())
 
     def test_cli_preview_only_discovers_metadata(self):
         source = self.archive("1.0.0")
@@ -384,7 +392,8 @@ class SaveTests(unittest.TestCase):
             archive.writestr("My Save/level.dat0", b"data")
         self.labels = {"slot1": "slot 1 (2.1.28, 2.0MB)", "slot2": "slot 2 (empty)"}
 
-    def upload(self, *argv, lifecycle="idle", size=None, donated=False, answers=None, fail=None, on_answer=None):
+    def upload(self, *argv, lifecycle="idle", size=None, donated=False, answers=None, fail=None, on_answer=None,
+               error=RuntimeError("Request failed")):
         """Run against a simulated service; answers=None means no terminal.
 
         Return (exit code, stdout, stderr)."""
@@ -393,7 +402,7 @@ class SaveTests(unittest.TestCase):
         def request(endpoint, fields, file=None):
             slot = fields["save"]
             if endpoint == fail:
-                raise RuntimeError("Request failed")
+                raise error
             if endpoint == "/api/save/delete":
                 del slots[slot]
                 labels[slot] = f"slot {slot[4:]} (empty)"
@@ -471,6 +480,14 @@ class SaveTests(unittest.TestCase):
         self.assertIn("was deleted, but the upload was not confirmed", err)
         code, _, err = self.upload("My Save", "1", answers=["y"], fail="/api/save/delete")
         self.assertEqual((code, err), (1, "Error: Request failed\n"))
+
+    def test_unconfirmed_deletion_warns(self):
+        code, _, err = self.upload("My Save", "1", answers=["y"], fail="/api/save/delete", error=app.Unconfirmed("Lost"))
+        self.assertEqual(code, 1)
+        self.assertIn("may have been deleted", err)
+        self.assertEqual(self.endpoints(), ["/api/save/delete"])
+        _, _, err = self.upload("My Save", "1", answers=["y"], lifecycle="running")
+        self.assertNotIn("may have been deleted", err)
 
     def test_upload_to_empty_slot(self):
         for name, slot in (("My Save", "2"), ("My Save.zip", "slot2"), (str(self.save), "2")):
@@ -628,11 +645,15 @@ class SaveTests(unittest.TestCase):
 
 class ProtocolTests(unittest.IsolatedAsyncioTestCase):
     def test_http_form_and_upload(self):
-        requests = []
+        requests, test = [], self
 
         class Opener:
             def open(self, request, timeout):
-                requests.append(request)
+                body = request.data
+                if not isinstance(body, bytes):
+                    body = b"".join(body)
+                    test.assertEqual(request.get_header("Content-length"), str(len(body)))
+                requests.append(SimpleNamespace(full_url=request.full_url, data=body))
                 return io.BytesIO(b'{"statusCode":200}')
 
         client = app.Client("not-sent-on-mutations")
@@ -660,6 +681,87 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(b"zip-content", requests[1].data)
         self.assertIn(b'name="save"\r\n\r\nslot4\r\n', requests[2].data)
         self.assertIn(b'filename="My_S_ve.zip"', requests[2].data)
+
+    def test_request_failures_are_classified(self):
+        def http_error(code):
+            return app.urllib.error.HTTPError("url", code, "", {}, None)
+
+        for error, unconfirmed in ((http_error(403), False), (http_error(502), True), (ConnectionResetError(), True),
+                                   (app.http.client.RemoteDisconnected(), True), (TimeoutError(), True)):
+            with self.subTest(error=error), \
+                    patch("urllib.request.build_opener", return_value=Mock(open=Mock(side_effect=error))):
+                with self.assertRaises(RuntimeError) as caught:
+                    app.Client("test").request("/api/save/delete", {"save": "slot1"})
+                self.assertEqual(isinstance(caught.exception, app.Unconfirmed), unconfirmed)
+
+    def test_slow_upload_may_exceed_timeout(self):
+        content = os.urandom(8 * 1048576)
+        received = bytearray()
+
+        def serve():
+            connection, _ = listener.accept()
+            with connection:
+                while content[-64:] not in received[-65536 - 1024:]:
+                    data = connection.recv(65536)
+                    if not data:
+                        return
+                    received.extend(data)
+                    time.sleep(0.02)
+                connection.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 18\r\nConnection: close\r\n\r\n{"statusCode":200}')
+
+        with socket.create_server(("127.0.0.1", 0)) as listener, tempfile.TemporaryDirectory() as directory:
+            save = Path(directory) / "save.zip"
+            save.write_bytes(content)
+            thread = threading.Thread(target=serve, daemon=True)
+            thread.start()
+            start = time.monotonic()
+            with patch.object(app, "BASE", f"http://127.0.0.1:{listener.getsockname()[1]}"):
+                app.Client("test", timeout=1).request("/api/save/upload", {"save": "slot1"}, save)
+            elapsed = time.monotonic() - start
+            thread.join(5)
+        self.assertGreater(elapsed, 1)
+        self.assertIn(content, received)
+
+    async def test_upload_ignores_unrelated_mod_lists(self):
+        for appears in (True, False):
+            with self.subTest(appears=appears), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "mod-settings.dat"
+                path.write_bytes(b"settings")
+                mod = app.Mod(app.SETTINGS, app.settings_version(b"settings"), app.SETTINGS, path)
+                old = {"id": 1, "text": "Old 1.0.0", "enabled": True}
+                messages = asyncio.Queue()
+                client = app.Client("test", timeout=1 if appears else 0.2)
+                client.mods, client.lifecycle, client.request = [old], "idle", Mock()
+
+                class Socket:
+                    def __aiter__(self):
+                        return self
+
+                    async def __anext__(self):
+                        return json.dumps({"type": "mods", "mods": await messages.get()})
+
+                async def events():
+                    await messages.put([old])  # Triggered by another session
+                    await asyncio.sleep(0.1)
+                    if appears:
+                        await messages.put([old, {"id": 2, "text": mod.label, "enabled": True}])
+
+                client.socket = Socket()
+                reader = asyncio.create_task(client.receive())
+                client.request.side_effect = lambda *args: asyncio.run_coroutine_threadsafe(events(), loop) and None
+                loop = asyncio.get_running_loop()
+                counts = dict.fromkeys(app.STATUS, 0)
+                try:
+                    with patch("sys.stdout", io.StringIO()):
+                        work = app.apply_actions(SimpleNamespace(keep_assets=False), client, [("upload", mod)], counts)
+                        if appears:
+                            await work
+                        else:
+                            with self.assertRaisesRegex(RuntimeError, "did not appear in the mod list"):
+                                await work
+                finally:
+                    reader.cancel()
+                self.assertEqual(counts["upload"], int(appears))
 
     async def test_login_snapshot_and_mutation(self):
         class Socket:
