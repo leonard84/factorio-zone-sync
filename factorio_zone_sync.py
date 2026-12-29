@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import ctypes
 from dataclasses import dataclass
 import getpass
 import json
@@ -20,7 +21,7 @@ import zipfile
 
 BASE = "https://factorio.zone"
 LIMIT = 268435456
-BUILTINS = {"base", "space-age", "quality", "elevated-rails"}
+BUILTINS = {"base", "space-age", "quality", "elevated-rails", "recycler"}
 STRIPPED = {".png", ".jpg", ".jpeg", ".wav", ".ogg"}
 
 
@@ -216,7 +217,7 @@ class Client:
             await self.wait(lambda: self.secret is not None)
             result = await asyncio.to_thread(self.request, "/api/user/login", {"userToken": self.token, "revision": 4, "reconnected": "false"})
             if result.get("allowed") is False or result.get("userToken") != self.token:
-                raise RuntimeError("Login rejected or returned a different userToken; copy the current browser token")
+                raise RuntimeError("Login rejected or returned a different userToken; copy the current browser token and rerun 'login' if it is stored")
             await self.wait(lambda: self.mods is not None and self.lifecycle is not None)
             return self
         except BaseException:
@@ -322,11 +323,70 @@ def default_mods():
     return Path.home() / ".factorio/mods"
 
 
+class DataBlob(ctypes.Structure):
+    _fields_ = [("size", ctypes.c_uint32), ("data", ctypes.c_void_p)]
+
+
+def dpapi(function, data):
+    """Run CryptProtectData/CryptUnprotectData for the current Windows user."""
+    if sys.platform != "win32":
+        raise RuntimeError("Token storage requires Windows; use FACTORIO_ZONE_USER_TOKEN instead")
+    call = getattr(ctypes.WinDLL("crypt32", use_last_error=True), function)
+    call.argtypes = [ctypes.POINTER(DataBlob), ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                     ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(DataBlob)]
+    call.restype = ctypes.c_int
+    free = ctypes.WinDLL("kernel32").LocalFree
+    free.argtypes, free.restype = [ctypes.c_void_p], ctypes.c_void_p
+    buffer = ctypes.create_string_buffer(data, len(data))
+    source, result = DataBlob(len(data), ctypes.addressof(buffer)), DataBlob()
+    # CRYPTPROTECT_UI_FORBIDDEN: fail instead of showing a system dialog.
+    if not call(ctypes.byref(source), None, None, None, None, 1, ctypes.byref(result)):
+        raise RuntimeError(f"{function} failed (Windows error {ctypes.get_last_error()})")
+    try:
+        return ctypes.string_at(result.data, result.size)
+    finally:
+        free(result.data)
+
+
+def token_path():
+    return Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData/Local")) / "factorio-zone-sync/token.dpapi"
+
+
+def save_token(token):
+    encrypted = dpapi("CryptProtectData", token.encode("utf-8"))
+    path = token_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(encrypted)
+    return path
+
+
+def load_token():
+    if sys.platform != "win32":
+        return None
+    try:
+        encrypted = token_path().read_bytes()
+    except FileNotFoundError:
+        return None
+    try:
+        return dpapi("CryptUnprotectData", encrypted).decode("utf-8")
+    except (RuntimeError, UnicodeDecodeError):
+        raise RuntimeError("Cannot decrypt the stored token; run 'login' again or 'logout' to remove it") from None
+
+
+def prompt_token():
+    token = getpass.getpass("Factorio Zone userToken: ").strip()
+    if not token:
+        raise ValueError("A userToken is required")
+    return token
+
+
 def main(argv=None):
     if hasattr(sys.stdout, "reconfigure") and not sys.stdout.isatty():
         sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("login", help="Store the userToken encrypted for the current Windows user (DPAPI)")
+    sub.add_parser("logout", help="Remove the stored userToken")
     for command in ("prepare", "list", "sync"):
         child = sub.add_parser(command)
         if command != "list":
@@ -345,14 +405,20 @@ def main(argv=None):
         if args.command == "prepare":
             for mod in prepare(args.mods_dir, args.output, not args.keep_assets):
                 print(f"{mod.path} ({mod.path.stat().st_size:,} bytes)")
+        elif args.command == "login":
+            if sys.platform != "win32":
+                raise RuntimeError("Token storage requires Windows; use FACTORIO_ZONE_USER_TOKEN instead")
+            print(f"Token stored encrypted in {save_token(prompt_token())}")
+        elif args.command == "logout":
+            existed = token_path().exists()
+            token_path().unlink(missing_ok=True)
+            print("Stored token removed." if existed else "No stored token.")
         else:
             if args.timeout <= 0:
                 raise ValueError("--timeout must be positive")
-            token = os.environ.get("FACTORIO_ZONE_USER_TOKEN") or getpass.getpass("Factorio Zone userToken: ")
-            if not token.strip():
-                raise ValueError("A userToken is required")
+            token = os.environ.get("FACTORIO_ZONE_USER_TOKEN", "").strip() or load_token() or prompt_token()
             mods = discover(args.mods_dir) if args.command == "sync" else []
-            asyncio.run(synchronize(args, mods, token.strip()))
+            asyncio.run(synchronize(args, mods, token))
     except (Exception, KeyboardInterrupt) as error:
         # Never print arbitrary network exceptions: they can contain credentials.
         message = str(error) if isinstance(error, (ValueError, RuntimeError)) else type(error).__name__

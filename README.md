@@ -39,8 +39,24 @@ Open Factorio Zone in the browser profile holding your server, open developer
 tools, and find `userToken` under Application/Storage → Local Storage →
 `https://factorio.zone`. Paste its value at the CLI's hidden prompt.
 Alternatively, supply the `FACTORIO_ZONE_USER_TOKEN` environment variable.
-The CLI does not store the token or accept it as a command-line argument.
+The CLI does not accept the token as a command-line argument.
 Treat the token as a password: it grants access to your Factorio Zone account.
+
+On Windows, you can store the token instead of entering it each time:
+
+```powershell
+# Prompt for the token and store it (rerun to replace it)
+uv run factorio-zone-sync login
+
+# Remove the stored token
+uv run factorio-zone-sync logout
+```
+
+The token is encrypted with the Windows Data Protection API (DPAPI) and saved to
+`%LOCALAPPDATA%\factorio-zone-sync\token.dpapi`. Only your Windows account can
+normally decrypt it, but any program running as you can do so too. `login` does not check
+the token with Factorio Zone. The token is stored only when you run `login`.
+Lookup order is the environment variable, the stored token, then the prompt.
 
 ## Commands
 

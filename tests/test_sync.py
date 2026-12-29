@@ -1,7 +1,9 @@
 import asyncio
 import io
 import json
+import os
 from pathlib import Path
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -21,6 +23,7 @@ class PreparationTests(unittest.TestCase):
         (self.mods / "mod-list.json").write_text(json.dumps({"mods": [
             {"name": "base", "enabled": True},
             {"name": "quality", "enabled": True},
+            {"name": "recycler", "enabled": True},
             {"name": "example", "enabled": True},
             {"name": "disabled", "enabled": False},
         ]}))
@@ -87,6 +90,68 @@ class PreparationTests(unittest.TestCase):
         prepare.assert_not_called()
         temporary.assert_not_called()
         self.assertEqual([m.path for m in sync.call_args.args[1]], [source, self.mods / "mod-settings.dat"])
+
+
+class TokenTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        environment = patch.dict("os.environ", {"LOCALAPPDATA": temp.name})
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop("FACTORIO_ZONE_USER_TOKEN", None)
+
+    def run_cli(self, *argv, entered=""):
+        """Return (exit code, stdout, stderr, token passed to synchronize, prompt mock)."""
+        with patch.object(app, "synchronize", new_callable=AsyncMock) as sync, \
+                patch.object(app.getpass, "getpass", return_value=entered) as prompt, \
+                patch("sys.stdout", io.StringIO()) as out, patch("sys.stderr", io.StringIO()) as err:
+            code = app.main(list(argv))
+        token = sync.call_args.args[2] if sync.call_args else None
+        return code, out.getvalue(), err.getvalue(), token, prompt
+
+    @unittest.skipUnless(sys.platform == "win32", "requires DPAPI")
+    def test_login_use_and_logout(self):
+        code, out, _, _, _ = self.run_cli("login", entered=" sécret-token ")
+        self.assertEqual(code, 0)
+        self.assertNotIn("sécret-token", out)
+        self.assertNotIn("sécret-token".encode(), app.token_path().read_bytes())
+        code, _, _, token, prompt = self.run_cli("list")
+        self.assertEqual((code, token), (0, "sécret-token"))
+        prompt.assert_not_called()
+        with patch.dict("os.environ", {"FACTORIO_ZONE_USER_TOKEN": "override"}):
+            self.assertEqual(self.run_cli("list")[3], "override")
+        self.run_cli("login", entered="new")
+        self.assertEqual(self.run_cli("list")[3], "new")
+        self.assertEqual(self.run_cli("logout")[0], 0)
+        self.assertFalse(app.token_path().exists())
+
+    @unittest.skipUnless(sys.platform == "win32", "requires DPAPI")
+    def test_corrupt_token_fails_with_hint(self):
+        app.save_token("secret")
+        app.token_path().write_bytes(b"garbage")
+        code, _, err, token, _ = self.run_cli("list")
+        self.assertEqual((code, token), (1, None))
+        self.assertIn("run 'login' again", err)
+
+    def test_prompted_token_is_not_stored(self):
+        self.assertEqual(self.run_cli("list", entered="typed")[3], "typed")
+        self.assertFalse(app.token_path().exists())
+
+    def test_empty_login_is_rejected(self):
+        self.assertEqual(self.run_cli("login", entered="  ")[0], 1)
+        self.assertFalse(app.token_path().exists())
+
+    def test_logout_without_token(self):
+        self.assertEqual(self.run_cli("logout")[:2], (0, "No stored token.\n"))
+
+    def test_other_platforms(self):
+        with patch.object(app.sys, "platform", "linux"):
+            code, _, err, _, prompt = self.run_cli("login", entered="secret")
+            self.assertEqual(code, 1)
+            self.assertIn("requires Windows", err)
+            prompt.assert_not_called()
+            self.assertEqual(self.run_cli("list", entered="typed")[3], "typed")
 
 
 class PlanningTests(unittest.TestCase):
