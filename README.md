@@ -6,15 +6,72 @@ A Python 3.11+ CLI to prepare and synchronize local Factorio mods with
 This is an unofficial tool, not affiliated with Factorio Zone or Wube Software. It
 uses the same undocumented interface as the website, which may change at any time.
 
+## Features
+
+- **Mod sync:** uploads missing mods and enables or disables remote mods to match your
+  local Factorio installation. Shows a preview unless you add `--apply`.
+- **Startup settings:** uploads `mod-settings.dat` when it has changed.
+- **Smaller uploads:** strips graphics and sounds from the uploaded copies; your local
+  mods stay untouched.
+- **Cleanup:** optionally deletes remote mods that you no longer use.
+- **Save upload:** pick a slot and a recent save from lists, or name them directly.
+  Asks before replacing a save and can back it up first.
+- **Save backup:** downloads a slot to a file with a timestamp in its name.
+- **Token storage:** on Windows, optionally stores your login token encrypted.
+
+## Install
+
+The tool is installed with [uv](https://docs.astral.sh/uv/). You do not need to install
+Python yourself: uv downloads a suitable version if none is found. Git is not needed either.
+
+On Windows, install uv, then open a new terminal so that `uv` is found:
+
 ```powershell
-uv sync --locked
-uv run factorio-zone-sync sync
-uv run factorio-zone-sync sync --apply
+winget install --id astral-sh.uv -e
 ```
 
-Run these commands from the project directory with `uv` installed. `uv` manages
-the `.venv` environment and installs the versions recorded in `uv.lock`;
-there is no need to activate the environment manually.
+On macOS and Linux, use `curl -LsSf https://astral.sh/uv/install.sh | sh` instead.
+
+Then install the tool from the current source on GitHub:
+
+```powershell
+uv tool install https://github.com/leonard84/factorio-zone-sync/archive/refs/heads/master.zip
+uv tool update-shell
+```
+
+`update-shell` adds uv's tool directory to your `PATH`. Open a new terminal afterwards.
+
+If you do not want to change your `PATH`, skip `update-shell` and run the tool by its full
+path. `uv tool dir --bin` prints the directory, by default `%USERPROFILE%\.local\bin`:
+
+```powershell
+& "$(uv tool dir --bin)\factorio-zone-sync" sync
+```
+
+Or run it without installing it, which only needs uv:
+
+```powershell
+uvx --from https://github.com/leonard84/factorio-zone-sync/archive/refs/heads/master.zip factorio-zone-sync sync
+```
+
+To update, install again with `--reinstall`:
+
+```powershell
+uv tool install --reinstall https://github.com/leonard84/factorio-zone-sync/archive/refs/heads/master.zip
+```
+
+To remove it, run `factorio-zone-sync logout` to delete a stored token, then
+`uv tool uninstall factorio-zone-sync`.
+
+## Synchronize mods
+
+```powershell
+# Preview the changes
+factorio-zone-sync sync
+
+# Apply them
+factorio-zone-sync sync --apply
+```
 
 `sync` previews changes by default. `--apply` uploads missing mods, enables the
 local enabled set, and disables other remote mods. Stop the server before applying.
@@ -38,10 +95,23 @@ an additional enable operation; any explicit enable request does.
 
 ## Authentication
 
-Open Factorio Zone in the browser profile holding your server, open developer
-tools, and find `userToken` under Application/Storage → Local Storage →
-`https://factorio.zone`. Paste its value at the CLI's hidden prompt.
-Alternatively, supply the `FACTORIO_ZONE_USER_TOKEN` environment variable.
+The CLI needs the `userToken` that the website keeps in your browser. To copy it with a
+bookmarklet, create a bookmark with this text as its URL:
+
+```text
+javascript:(()=>{const t=location.origin==='https://factorio.zone'&&localStorage.getItem('userToken');if(!t){alert('No userToken found. Open https://factorio.zone first.');return}navigator.clipboard.writeText(t).then(()=>alert('userToken copied. Treat it like a password.'),()=>prompt('Copy the userToken:',t))})()
+```
+
+Then open Factorio Zone in the browser profile holding your server and click the bookmark.
+It only reads the token and copies it to the clipboard; nothing is sent anywhere. If the
+browser blocks clipboard access, it shows the token so that you can copy it yourself. Copy
+something else afterwards, and note that a clipboard history (Windows: `Win+V`) may keep it.
+
+To do it by hand instead, open developer tools and find `userToken` under
+Application/Storage → Local Storage → `https://factorio.zone`.
+
+Paste the token at the CLI's hidden prompt. Alternatively, supply the
+`FACTORIO_ZONE_USER_TOKEN` environment variable.
 The CLI does not accept the token as a command-line argument.
 Treat the token as a password: it grants access to your Factorio Zone account.
 
@@ -49,10 +119,10 @@ On Windows, you can store the token instead of entering it each time:
 
 ```powershell
 # Prompt for the token and store it (rerun to replace it)
-uv run factorio-zone-sync login
+factorio-zone-sync login
 
 # Remove the stored token
-uv run factorio-zone-sync logout
+factorio-zone-sync logout
 ```
 
 The token is encrypted with the Windows Data Protection API (DPAPI) and saved to
@@ -65,38 +135,38 @@ Lookup order is the environment variable, the stored token, then the prompt.
 
 ```powershell
 # List remote mods (no local mods required)
-uv run factorio-zone-sync list
+factorio-zone-sync list
 
 # Choose another Factorio mods directory
-uv run factorio-zone-sync sync --mods-dir 'D:\Games\Factorio\mods'
+factorio-zone-sync sync --mods-dir 'D:\Games\Factorio\mods'
 
 # Re-upload even when the remote title/version matches
-uv run factorio-zone-sync sync --refresh --apply
+factorio-zone-sync sync --refresh --apply
 
 # Prepare ZIPs for manual upload without logging in
-uv run factorio-zone-sync prepare --output .\out
+factorio-zone-sync prepare --output .\out
 
 # Retain graphics/audio instead of stripping them
-uv run factorio-zone-sync prepare --keep-assets --output .\full-mods
+factorio-zone-sync prepare --keep-assets --output .\full-mods
 ```
 
 ### Saves
 
 ```powershell
 # List the save slots
-uv run factorio-zone-sync saves
+factorio-zone-sync saves
 
 # Choose a slot and a local save from lists, then upload
-uv run factorio-zone-sync upload-save
+factorio-zone-sync upload-save
 
 # Upload a save by name (or path) to slot 4
-uv run factorio-zone-sync upload-save 'My Save' 4
+factorio-zone-sync upload-save 'My Save' 4
 
 # Choose a slot from a list and back it up
-uv run factorio-zone-sync backup-save
+factorio-zone-sync backup-save
 
 # Back up slot 4 to a local file with a timestamp in its name
-uv run factorio-zone-sync backup-save 4
+factorio-zone-sync backup-save 4
 ```
 
 Without arguments, `upload-save` asks for a slot, then lists local saves with the most
@@ -153,7 +223,13 @@ in seconds (default 60). Uploads may take longer in total while data keeps flowi
   selected mods and refuses to overwrite
   output archives; use a fresh output directory for each run.
 
-## Validation and limitations
+## Development
+
+To run from a clone or an extracted source ZIP, prefix the commands with `uv run` in the
+project directory, for example `uv run factorio-zone-sync sync`. uv creates the `.venv`
+environment with the versions recorded in `uv.lock`; there is no need to activate it.
+
+Run the tests with:
 
 ```powershell
 uv run --locked python -m unittest discover -s tests -v
@@ -162,6 +238,8 @@ uv run --locked python -m unittest discover -s tests -v
 After changing dependencies in `pyproject.toml`, run `uv lock` and commit
 `uv.lock` alongside it. Use `uv lock --upgrade` to intentionally update locked
 versions. Build distribution archives with `uv build`.
+
+## Validation and limitations
 
 Tests cover ZIP preparation, selection, plans, and a simulated WebSocket session.
 Login, listing, mod and save uploads, save downloads and replacement, disabling, and deleting have
