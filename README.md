@@ -21,7 +21,8 @@ archive is prepared only when its upload is needed; matching mods are skipped
 unless `--refresh` is set. Startup settings are still uploaded on every applied sync.
 The CLI never starts or stops your server. Use `--prune --apply` to delete other
 remote mods instead of disabling them. Uploads happen before disabling/deleting
-older mods. Operations are sequential and stop at the first error; changes already
+older mods. Old copies of the startup settings are always deleted once the new
+ones are uploaded. Operations are sequential and stop at the first error; changes already
 completed are not rolled back. Rerun the preview after a failure.
 
 Output uses 📦 for uploads, ✅ for enabled mods, ⏸️ for disabled mods, and 🗑️
@@ -96,7 +97,11 @@ on Linux. `--timeout` sets the network/event timeout in seconds (default 60).
   does not calculate stripped sizes; this check happens during preparation.
 - Matches the remote `text` field against `info.json` title + version. The reference
   frontend exposes no content hashes or internal mod names. Same-version content
-  changes require `--refresh`; ambiguous matching titles fail instead of guessing.
+  changes require `--refresh`. If several remote copies match, the newest is kept.
+- Uploading an existing title + version adds a second copy on the site. After a
+  successful upload, sync disables the older copies, or deletes them with `--prune`.
+  Startup settings are the exception: every applied sync uploads `mod-settings.dat`,
+  then permanently deletes all older remote copies, even without `--prune`.
 - Sync prepares one upload at a time in a temporary directory, removed after that
   upload (including on failure). Preparation runs in a worker thread so the
   WebSocket session can keep receiving events. `prepare` still prepares all
@@ -114,12 +119,14 @@ After changing dependencies in `pyproject.toml`, run `uv lock` and commit
 versions. Build distribution archives with `uv build`.
 
 Tests cover ZIP preparation, selection, plans, and a simulated WebSocket session.
-No live authenticated server has been tested. In particular, replacing an existing
-version/settings archive depends on the service accepting another upload of that
-mod; if it rejects the upload, the CLI stops without deleting the original.
+Login, listing, uploads, and disabling have been used against the live service;
+deleting mods has not been verified there. If an upload is rejected, the CLI stops
+without disabling or deleting existing copies.
 The API is inferred from the bundled frontend and may change. Keep other browser
-sessions from modifying mods during a sync. Each mutation waits for a mod-list
-event, and the final enabled set is checked against the local selection.
+sessions from modifying mods during a sync. Each upload waits for a
+mod-list event. The service sends none after toggles, so toggles and deletions rely
+on its success response. After applying changes, the final enabled set is read through
+a fresh login and checked against the local selection.
 
 Archive rewriting streams individual entries, but HTTP upload buffers one prepared
 ZIP plus its multipart body in memory. Large uploads may need several hundred MiB

@@ -108,13 +108,16 @@ def plan(mods, remote, prune=False, refresh=False):
     keep = set()
     for mod in mods:
         matches = [m for m in remote if m["text"] == mod.label]
-        if len(matches) > 1:
-            raise ValueError(f"Ambiguous remote mod: {mod.label}")
-        if matches:
-            match = matches[0]
+        # Uploads add a record even if the title/version exists, so a refreshed
+        # mod supersedes every existing copy. Otherwise keep the newest copy.
+        if mod.name == "mod-settings.dat":
+            # Always replace settings: delete old copies once the upload succeeded.
+            actions.append(("upload", mod))
+            actions.extend(("delete", match) for match in matches)
+            keep.update(match["id"] for match in matches)
+        elif matches and not refresh:
+            match = max(matches, key=lambda m: m["id"])
             keep.add(match["id"])
-            if refresh or mod.name == "mod-settings.dat":
-                actions.append(("upload", mod))
             if not match["enabled"]:
                 actions.append(("enable", match))
         else:
@@ -196,7 +199,10 @@ class Client:
 
     async def wait(self, predicate):
         async with self.condition:
-            await asyncio.wait_for(self.condition.wait_for(lambda: self.failure or predicate()), self.timeout)
+            try:
+                await asyncio.wait_for(self.condition.wait_for(lambda: self.failure or predicate()), self.timeout)
+            except TimeoutError:
+                raise RuntimeError("Timed out waiting for Factorio Zone; rerun to re-plan") from None
             if self.failure:
                 raise RuntimeError("WebSocket session failed; rerun to re-plan") from None
 
@@ -235,7 +241,14 @@ class Client:
             raise RuntimeError("Server must be idle before changing mods")
         before = self.generation
         await asyncio.to_thread(self.request, endpoint, fields, file)
-        await self.wait(lambda: self.generation > before)
+        if file is not None:
+            await self.wait(lambda: self.generation > before)
+        # The service sends no mod list after toggles, so rely on its success
+        # response. synchronize() verifies the result with a fresh login.
+        elif endpoint == "/api/mod/toggle":
+            self.mods = [{**m, "enabled": fields["enabled"] == "true"} if m["id"] == fields["modId"] else m for m in self.mods]
+        elif endpoint == "/api/mod/delete":
+            self.mods = [m for m in self.mods if m["id"] != fields["modId"]]
 
 
 STATUS = {"upload": "📦", "enable": "✅", "disable": "⏸️", "delete": "🗑️"}
@@ -270,9 +283,12 @@ async def synchronize(args, mods, token):
         complete = False
         try:
             await apply_actions(args, client, actions, counts)
-            expected = {m.label for m in mods}
-            enabled = {m["text"] for m in client.mods if m["enabled"]}
-            if enabled != expected or (args.prune and {m["text"] for m in client.mods} != expected):
+            if actions:
+                async with Client(token, args.timeout) as fresh:
+                    client.mods = fresh.mods
+            expected = sorted(m.label for m in mods)
+            enabled = sorted(m["text"] for m in client.mods if m["enabled"])
+            if enabled != expected or (args.prune and len(client.mods) != len(expected)):
                 raise RuntimeError("Final remote state differs from the plan; rerun to re-plan")
             complete = True
             if actions:
@@ -288,10 +304,11 @@ async def apply_actions(args, client, actions, counts):
         if action == "upload":
             if client.failure or client.lifecycle != "idle":
                 raise RuntimeError("Server must be idle before changing mods")
+            existing = {m["id"] for m in client.mods}
             with tempfile.TemporaryDirectory(prefix="factorio-zone-sync-") as temporary:
                 prepared = await asyncio.to_thread(prepare_mod, item, Path(temporary), not args.keep_assets)
                 await client.mutate("/api/mod/upload", {}, prepared.path)
-            matches = [m for m in client.mods if m["text"] == item.label]
+            matches = [m for m in client.mods if m["text"] == item.label and m["id"] not in existing]
             if len(matches) != 1:
                 raise RuntimeError(f"Cannot verify uploaded mod: {item.label}")
             counts["upload"] += 1
@@ -301,8 +318,8 @@ async def apply_actions(args, client, actions, counts):
                 counts["enable"] += 1
                 print(f"✅ enabled {item.label}")
         else:
-            # Resolve IDs again because an upload may replace the remote record.
-            matches = [m for m in client.mods if m["text"] == item["text"]]
+            # Several copies can share a title/version, so match the planned ID.
+            matches = [m for m in client.mods if m["id"] == item["id"] and m["text"] == item["text"]]
             if len(matches) != 1:
                 raise RuntimeError("Remote mods changed during synchronization; rerun to re-plan")
             fields = {"modId": matches[0]["id"]}

@@ -171,16 +171,22 @@ class PlanningTests(unittest.TestCase):
 
     def test_settings_always_refreshed(self):
         mod = app.Mod("mod-settings.dat", "3.14.15", "mod-settings.dat", Path("unused"))
-        self.assertEqual(app.plan([mod], [{**self.remote, "text": mod.label}])[0][0], "upload")
+        remote = [{**self.remote, "text": mod.label}, {**self.remote, "id": 8, "text": mod.label}]
+        remote[1]["enabled"] = False
+        old = {"id": 1, "text": "Old 1.0.0", "enabled": True}
+        for prune, retire in ((False, "disable"), (True, "delete")):
+            self.assertEqual(app.plan([mod], [old, *remote], prune),
+                             [("upload", mod), ("delete", remote[0]), ("delete", remote[1]), (retire, old)])
 
-    def test_ambiguous_remote_fails(self):
-        with self.assertRaisesRegex(ValueError, "Ambiguous"):
-            app.plan([self.local], [self.remote, {**self.remote, "id": 8}])
+    def test_newest_duplicate_is_kept(self):
+        newest = {**self.remote, "id": 8}
+        self.assertEqual(app.plan([self.local], [newest, self.remote]), [("disable", self.remote)])
+        self.assertEqual(app.plan([self.local], [newest, {**self.remote, "enabled": False}]), [])
 
 
 class LazySyncTests(unittest.IsolatedAsyncioTestCase):
     async def run_sync(self, *, apply=True, refresh=False, matched=True, enabled=True,
-                       settings=False, fail_upload=False, keep_assets=False, lifecycle="idle"):
+                       settings=False, fail_upload=False, keep_assets=False, lifecycle="idle", prune=False):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source = root / "example_1.0.0.zip"
@@ -209,13 +215,16 @@ class LazySyncTests(unittest.IsolatedAsyncioTestCase):
                     if fail_upload:
                         raise RuntimeError("Upload failed")
                     label = f"{info['title']} {info['version']}"
-                    client.mods = [m for m in client.mods if m["text"] != label]
-                    client.mods.append({"id": len(client.mods), "text": label, "enabled": True})
+                    # The live service adds a record instead of replacing the old one.
+                    new_id = max((m["id"] for m in client.mods), default=-1) + 1
+                    client.mods = [*client.mods, {"id": new_id, "text": label, "enabled": True}]
+                elif endpoint.endswith("delete"):
+                    client.mods = [m for m in client.mods if m["id"] != fields["modId"]]
                 elif endpoint.endswith("toggle"):
                     next(m for m in client.mods if m["id"] == fields["modId"])["enabled"] = fields["enabled"] == "true"
 
             client.mutate.side_effect = mutate
-            args = SimpleNamespace(command="sync", timeout=1, prune=False, refresh=refresh,
+            args = SimpleNamespace(command="sync", timeout=1, prune=prune, refresh=refresh,
                                    apply=apply, keep_assets=keep_assets)
             with patch.object(app, "Client", return_value=client), \
                     patch.object(app, "prepare_mod", wraps=app.prepare_mod) as prepare, \
@@ -230,6 +239,7 @@ class LazySyncTests(unittest.IsolatedAsyncioTestCase):
             for path, _ in uploaded:
                 self.assertFalse(path.parent.exists(), "Upload temporary directory was not removed")
             self.assertTrue(source.exists())
+            self.remote = client.mods
             return prepare.call_count, temporary.call_count, uploaded
 
     async def test_preview_never_prepares_missing_mods_or_settings(self):
@@ -261,6 +271,33 @@ class LazySyncTests(unittest.IsolatedAsyncioTestCase):
         prepared, _, uploads = await self.run_sync(settings=True)
         self.assertEqual(prepared, 1)
         self.assertEqual(set(uploads[0][1]), {"info.json", "mod-settings.dat"})
+        self.assertEqual([(m["id"], m["enabled"]) for m in self.remote], [(0, True), (2, True)])
+        self.assertIn("disable: 0) | deleted: 1", self.output)
+        self.assertIn("Synchronization complete.", self.output)
+
+    async def test_final_state_is_verified_with_fresh_login(self):
+        def client(mods):
+            result = AsyncMock(mods=mods, failure=None, lifecycle="idle")
+            result.__aenter__.return_value = result
+            result.__aexit__.return_value = False
+            return result
+
+        old = {"id": 1, "text": "Old 1.0.0", "enabled": True}
+        args = SimpleNamespace(command="sync", timeout=1, prune=False, refresh=False, apply=True)
+        with patch.object(app, "Client", side_effect=[client([old]), client([old])]), \
+                patch("sys.stdout", new_callable=io.StringIO) as output:
+            with self.assertRaisesRegex(RuntimeError, "Final remote state differs"):
+                await app.synchronize(args, [], "test")
+        self.assertIn("Summary (incomplete)", output.getvalue())
+
+    async def test_failed_settings_upload_keeps_old_copy(self):
+        await self.run_sync(settings=True, fail_upload=True)
+        self.assertEqual([m["id"] for m in self.remote], [0, 1])
+
+    async def test_prune_deletes_superseded_copies(self):
+        await self.run_sync(settings=True, refresh=True, prune=True)
+        self.assertEqual([(m["id"], m["enabled"]) for m in self.remote], [(2, True), (3, True)])
+        self.assertIn("uploaded: 2 | changes: 0 (enable: 0, disable: 0) | deleted: 2", self.output)
 
     async def test_upload_failure_cleans_temporary_archive(self):
         prepared, _, uploads = await self.run_sync(matched=False, fail_upload=True)
@@ -349,7 +386,9 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
             calls.append((endpoint, fields))
             if endpoint.endswith("login"):
                 loop.call_soon_threadsafe(socket.queue.put_nowait, '{"type":"idle"}')
-            loop.call_soon_threadsafe(socket.queue.put_nowait, '{"type":"mods","mods":[]}')
+                mods = [{"id": 1, "text": "A", "enabled": True}, {"id": 2, "text": "B", "enabled": True}]
+                loop.call_soon_threadsafe(socket.queue.put_nowait, json.dumps({"type": "mods", "mods": mods}))
+            # Like the live service, send no mod list after toggles.
             return {"statusCode": 200, "userToken": "test-token"}
 
         # Inject the optional dependency so tests run without installation or network.
@@ -360,14 +399,21 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
         with patch.dict("sys.modules", {"websockets.asyncio.client": module}), patch.object(client, "request", request):
             async with client:
                 self.assertEqual(client.secret, "test-secret")
-                self.assertEqual(client.mods, [])
+                self.assertEqual([m["enabled"] for m in client.mods], [True, True])
                 await client.mutate("/api/mod/toggle", {"modId": 1, "enabled": "false"})
+                self.assertEqual([m["enabled"] for m in client.mods], [False, True])
+                await client.mutate("/api/mod/delete", {"modId": 1})
+                self.assertEqual([m["id"] for m in client.mods], [2])
                 client.lifecycle = "running"
                 with self.assertRaisesRegex(RuntimeError, "idle"):
                     await client.mutate("/api/mod/delete", {"modId": 1})
         self.assertTrue(socket.closed)
         self.assertEqual(calls[0][1], {"userToken": "test-token", "revision": 4, "reconnected": "false"})
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(calls), 3)
+
+    async def test_wait_timeout_is_explained(self):
+        with self.assertRaisesRegex(RuntimeError, "Timed out"):
+            await app.Client("test", timeout=0.01).wait(lambda: False)
 
     async def test_disconnect_fails_wait(self):
         client = app.Client("test", timeout=0.1)
