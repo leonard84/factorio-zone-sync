@@ -419,13 +419,13 @@ def ask(prompt):
     return answer
 
 
-def pick_slot(labels):
+def pick_slot(labels, action):
     print("Save slots:")
     for label in labels.values():
         print(f"  {label}")
     while True:
         try:
-            slot = slot_id(ask("Upload to slot number (q to cancel): "))
+            slot = slot_id(ask(f"{action} slot number (q to cancel): "))
         except argparse.ArgumentTypeError:
             slot = None
         if slot in labels:
@@ -628,7 +628,7 @@ def main(argv=None):
     upload.add_argument("slot", nargs="?", type=slot_id, help="Slot number, such as 4 (default: choose from a list)")
     upload.add_argument("--saves-dir", type=Path, default=default_mods().parent / "saves")
     backup = sub.add_parser("backup-save", help="Download a slot to a timestamped local file")
-    backup.add_argument("slot", type=slot_id, help="Slot number, such as 4")
+    backup.add_argument("slot", nargs="?", type=slot_id, help="Slot number, such as 4 (default: choose from a list)")
     backup.add_argument("--output", type=Path, default=default_mods().parent / "saves", help="Target directory (default: Factorio's saves)")
     for child in (saves, upload, backup):
         child.add_argument("--timeout", type=float, default=60)
@@ -665,6 +665,8 @@ def main(argv=None):
                 if args.slot is None and not sys.stdin.isatty():
                     raise ValueError("Specify a save and a slot when not running in a terminal")
                 save = find_save(args.save, args.saves_dir) if args.save else None
+            if args.command == "backup-save" and args.slot is None and not sys.stdin.isatty():
+                raise ValueError("Specify a slot when not running in a terminal")
             token = os.environ.get("FACTORIO_ZONE_USER_TOKEN", "").strip() or load_token() or prompt_token()
             if args.command == "saves":
                 asyncio.run(list_saves(args, token))
@@ -672,7 +674,7 @@ def main(argv=None):
                 # Prompt between sessions, so none is held open while waiting for input.
                 labels, occupied = asyncio.run(fetch_slots(args, token))
                 if args.slot is None:
-                    args.slot = pick_slot(labels)
+                    args.slot = pick_slot(labels, "Upload to")
                 if save is None:
                     save = find_save(pick_save(args.saves_dir), args.saves_dir)
                 if args.slot in occupied and sys.stdin.isatty():
@@ -683,6 +685,11 @@ def main(argv=None):
                 else:
                     asyncio.run(upload_save(args, save, token))
             elif args.command == "backup-save":
+                if args.slot is None:
+                    labels, occupied = asyncio.run(fetch_slots(args, token))
+                    if not occupied:
+                        raise ValueError("Nothing to back up: all slots are empty")
+                    args.slot = pick_slot({slot: labels[slot] for slot in labels if slot in occupied}, "Back up")
                 asyncio.run(backup_save(args, token))
             else:
                 mods = discover(args.mods_dir) if args.command == "sync" else []

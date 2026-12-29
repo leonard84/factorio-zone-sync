@@ -515,10 +515,10 @@ class SaveTests(unittest.TestCase):
         return result, out.getvalue()
 
     def test_pick_slot(self):
-        result, out = self.pick(app.pick_slot, ["", "x", "9", "2"], self.labels)
+        result, out = self.pick(app.pick_slot, ["", "x", "9", "2"], self.labels, "Upload to")
         self.assertEqual(result, "slot2")
         self.assertEqual(out.count("Enter one of"), 3)
-        self.assertEqual(self.pick(app.pick_slot, ["q"], self.labels)[0], "Cancelled")
+        self.assertEqual(self.pick(app.pick_slot, ["q"], self.labels, "Upload to")[0], "Cancelled")
 
     def test_pick_save_sorts_by_recency_and_pages(self):
         folder = self.root / "saves"
@@ -552,9 +552,9 @@ class SaveTests(unittest.TestCase):
     def test_pickers_need_a_terminal(self):
         self.assertIn("Specify a save and a slot", self.upload()[2])
         # The Windows null device claims to be a terminal.
-        self.assertIn("No input available", self.pick(app.pick_slot, EOFError, self.labels)[0])
+        self.assertIn("No input available", self.pick(app.pick_slot, EOFError, self.labels, "Upload to")[0])
 
-    def backup(self, slot="1", content=None, size=None, lifecycle="idle", name="../My: Save.zip"):
+    def backup(self, slot="1", content=None, size=None, lifecycle="idle", name="../My: Save.zip", answers=None):
         """Return (exit code, stderr, files in the output directory)."""
         content = self.save.read_bytes() if content is None else content
         client = app.Client("test", timeout=0.05)
@@ -566,10 +566,12 @@ class SaveTests(unittest.TestCase):
         with patch.object(app.Client, "__aenter__", lambda self: asyncio.sleep(0, self)), \
                 patch.object(app.Client, "__aexit__", lambda self, *args: asyncio.sleep(0)), \
                 patch.object(app, "Client", return_value=client), \
+                patch("sys.stdin", Mock(isatty=lambda: answers is not None)), \
+                patch("builtins.input", side_effect=answers), \
                 patch.object(app, "datetime", Mock(now=lambda: datetime(2026, 12, 29, 18, 5, 9))), \
                 patch.dict("os.environ", {"FACTORIO_ZONE_USER_TOKEN": "test"}), \
                 patch("sys.stdout", io.StringIO()), patch("sys.stderr", io.StringIO()) as err:
-            code = app.main(["backup-save", slot, "--output", str(output)])
+            code = app.main(["backup-save", *([slot] if slot else []), "--output", str(output)])
         return code, err.getvalue(), sorted(p.name for p in output.glob("*"))
 
     def test_backup_has_timestamp_and_never_overwrites(self):
@@ -580,6 +582,25 @@ class SaveTests(unittest.TestCase):
         self.assertEqual((code, files), (1, [name]))
         self.assertIn("overwrite", err)
         self.download.assert_not_called()
+
+    def test_backup_without_slot_uses_picker(self):
+        code, err, files = self.backup(slot=None)
+        self.assertEqual((code, files), (1, []))
+        self.assertIn("Specify a slot", err)
+        self.assertIn("Cancelled", self.backup(slot=None, answers=["q"])[1])
+        self.download.assert_not_called()
+        with patch.object(app, "pick_slot", wraps=app.pick_slot) as picker:
+            code, err, files = self.backup(slot=None, answers=["2", "1"])
+        self.assertEqual(picker.call_args.args[0], {"slot1": self.labels["slot1"]})
+        self.assertEqual((code, err, len(files)), (0, "", 1))
+        self.assertEqual(self.download.call_args.args[0], "slot1")
+
+    def test_backup_picker_with_only_empty_slots(self):
+        async def slots(args, token):
+            return {"slot2": self.labels["slot2"]}, {}
+
+        with patch.object(app, "fetch_slots", slots):
+            self.assertIn("all slots are empty", self.backup(slot=None, answers=[])[1])
 
     def test_backup_without_name_uses_slot(self):
         self.assertEqual(self.backup(name=None)[2], ["slot1_20261229-180509.zip"])

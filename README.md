@@ -90,6 +90,9 @@ uv run factorio-zone-sync upload-save
 # Upload a save by name (or path) to slot 4
 uv run factorio-zone-sync upload-save 'My Save' 4
 
+# Choose a slot from a list and back it up
+uv run factorio-zone-sync backup-save
+
 # Back up slot 4 to a local file with a timestamp in its name
 uv run factorio-zone-sync backup-save 4
 ```
