@@ -18,10 +18,10 @@ there is no need to activate the environment manually.
 local enabled set, and disables other remote mods. Stop the server before applying.
 Previews read local mod metadata without preparing ZIPs. With `--apply`, each
 archive is prepared only when its upload is needed; matching mods are skipped
-unless `--refresh` is set. Startup settings are still uploaded on every applied sync.
+unless `--refresh` is set. Startup settings are uploaded only when they changed.
 The CLI never starts or stops your server. Use `--prune --apply` to delete other
 remote mods instead of disabling them. Uploads happen before disabling/deleting
-older mods. Old copies of the startup settings are always deleted once the new
+older mods. Old copies of the startup settings are always deleted, after any new
 ones are uploaded. Operations are sequential and stop at the first error; changes already
 completed are not rolled back. Rerun the preview after a failure.
 
@@ -92,7 +92,10 @@ on Linux. `--timeout` sets the network/event timeout in seconds (default 60).
 - Strips PNG/JPG/JPEG/WAV/OGG files and `.git` entries, following `prepare-mods.ps1`.
   Original files remain untouched. `--keep-assets` preserves all archive entries.
 - Packages `mod-settings.dat` with the same synthetic metadata as the PowerShell
-  script, if present. Settings are uploaded on every sync since their version is fixed.
+  script, if present, except that the version is a fingerprint of the file's content
+  instead of `3.14.15`. The site shows the version, so sync can skip
+  unchanged settings. Changes made to the settings on the server are not detected;
+  use `--refresh` to upload the local settings anyway.
 - Rejects prepared files at or above the site's 256 MiB upload limit. Preview
   does not calculate stripped sizes; this check happens during preparation.
 - Matches the remote `text` field against `info.json` title + version. The reference
@@ -100,8 +103,8 @@ on Linux. `--timeout` sets the network/event timeout in seconds (default 60).
   changes require `--refresh`. If several remote copies match, the newest is kept.
 - Uploading an existing title + version adds a second copy on the site. After a
   successful upload, sync disables the older copies, or deletes them with `--prune`.
-  Startup settings are the exception: every applied sync uploads `mod-settings.dat`,
-  then permanently deletes all older remote copies, even without `--prune`.
+  Startup settings are the exception: all copies except the current one are
+  permanently deleted, even without `--prune`.
 - Sync prepares one upload at a time in a temporary directory, removed after that
   upload (including on failure). Preparation runs in a worker thread so the
   WebSocket session can keep receiving events. `prepare` still prepares all
@@ -119,8 +122,9 @@ After changing dependencies in `pyproject.toml`, run `uv lock` and commit
 versions. Build distribution archives with `uv build`.
 
 Tests cover ZIP preparation, selection, plans, and a simulated WebSocket session.
-Login, listing, uploads, and disabling have been used against the live service;
-deleting mods has not been verified there. If an upload is rejected, the CLI stops
+Login, listing, uploads, disabling, and deleting have been used against the live
+service. Whether a server still loads startup settings uploaded with a fingerprint
+version has not been verified. If an upload is rejected, the CLI stops
 without disabling or deleting existing copies.
 The API is inferred from the bundled frontend and may change. Keep other browser
 sessions from modifying mods during a sync. Each upload waits for a

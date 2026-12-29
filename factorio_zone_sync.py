@@ -6,6 +6,7 @@ import asyncio
 import ctypes
 from dataclasses import dataclass
 import getpass
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -23,6 +24,9 @@ BASE = "https://factorio.zone"
 LIMIT = 268435456
 BUILTINS = {"base", "space-age", "quality", "elevated-rails", "recycler"}
 STRIPPED = {".png", ".jpg", ".jpeg", ".wav", ".ogg"}
+SETTINGS = "mod-settings.dat"
+# Any version, including the fixed 3.14.15 from prepare-mods.ps1.
+SETTINGS_LABEL = re.compile(r"mod-settings\.dat \d+\.\d+\.\d+")
 
 
 @dataclass
@@ -41,6 +45,15 @@ def version_key(value):
     if not re.fullmatch(r"\d+\.\d+\.\d+", value):
         raise ValueError(f"Unsupported mod version: {value}")
     return tuple(map(int, value.split(".")))
+
+
+def settings_version(data):
+    """Encode a content fingerprint as a version, which the site shows in its mod list.
+
+    Factorio limits each version component to 16 bits.
+    """
+    digest = hashlib.sha256(data).digest()
+    return ".".join(str(int.from_bytes(digest[i:i + 2], "big")) for i in (0, 2, 4))
 
 
 def discover(folder):
@@ -64,9 +77,9 @@ def discover(folder):
     if missing:
         raise ValueError("Missing ZIP archives for enabled mods: " + ", ".join(missing))
     mods = [max(mods, key=lambda m: version_key(m.version)) for mods in found.values()]
-    settings = folder / "mod-settings.dat"
+    settings = folder / SETTINGS
     if settings.exists():
-        mods.append(Mod("mod-settings.dat", "3.14.15", "mod-settings.dat", settings))
+        mods.append(Mod(SETTINGS, settings_version(settings.read_bytes()), SETTINGS, settings))
     return mods
 
 
@@ -77,13 +90,16 @@ def prepare(folder, output, strip=True):
 def prepare_mod(mod, output, strip=True):
     """Prepare one upload from its original ZIP or startup settings file."""
     output.mkdir(parents=True, exist_ok=True)
-    settings = mod.name == "mod-settings.dat"
+    settings = mod.name == SETTINGS
     target = output / ("mod-settings.zip" if settings else mod.path.name)
     if target.resolve() == mod.path.resolve() or target.exists():
         raise ValueError(f"Refusing to overwrite {target}")
     if settings:
+        data = mod.path.read_bytes()
+        if settings_version(data) != mod.version:
+            raise ValueError(f"{SETTINGS} changed while syncing; rerun to re-plan")
         with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as archive:
-            archive.write(mod.path, "mod-settings.dat")
+            archive.writestr(SETTINGS, data)
             archive.writestr("info.json", json.dumps({"name": mod.name, "version": mod.version, "title": mod.title, "description": "Startup settings prepared by factorio-zone-sync"}))
     else:
         with zipfile.ZipFile(mod.path) as src, zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as dst:
@@ -110,18 +126,18 @@ def plan(mods, remote, prune=False, refresh=False):
         matches = [m for m in remote if m["text"] == mod.label]
         # Uploads add a record even if the title/version exists, so a refreshed
         # mod supersedes every existing copy. Otherwise keep the newest copy.
-        if mod.name == "mod-settings.dat":
-            # Always replace settings: delete old copies once the upload succeeded.
-            actions.append(("upload", mod))
-            actions.extend(("delete", match) for match in matches)
-            keep.update(match["id"] for match in matches)
-        elif matches and not refresh:
+        if matches and not refresh:
             match = max(matches, key=lambda m: m["id"])
             keep.add(match["id"])
             if not match["enabled"]:
                 actions.append(("enable", match))
         else:
             actions.append(("upload", mod))
+        if mod.name == SETTINGS:
+            # Only one settings copy is useful: delete the others, after any upload.
+            old = [m for m in remote if SETTINGS_LABEL.fullmatch(m["text"]) and m["id"] not in keep]
+            actions.extend(("delete", m) for m in old)
+            keep.update(m["id"] for m in old)
     for mod in remote:
         if mod["id"] not in keep:
             if prune:

@@ -48,14 +48,33 @@ class PreparationTests(unittest.TestCase):
         original = source.read_bytes()
         (self.mods / "mod-settings.dat").write_bytes(b"settings")
         mods = app.prepare(self.mods, self.root / "out")
-        self.assertEqual([m.version for m in mods], ["1.10.0", "3.14.15"])
+        self.assertEqual([m.version for m in mods], ["1.10.0", app.settings_version(b"settings")])
         self.assertEqual(source.read_bytes(), original)
         with zipfile.ZipFile(mods[0].path) as archive:
             self.assertEqual(len(archive.namelist()), 3)
             self.assertIn("example_1.10.0/control.lua", archive.namelist())
         with zipfile.ZipFile(mods[1].path) as archive:
             self.assertEqual(archive.read("mod-settings.dat"), b"settings")
-            self.assertEqual(json.loads(archive.read("info.json"))["name"], "mod-settings.dat")
+            info = json.loads(archive.read("info.json"))
+        self.assertEqual((info["name"], info["title"]), ("mod-settings.dat", "mod-settings.dat"))
+        self.assertEqual(info["version"], app.settings_version(b"settings"))
+
+    def test_settings_version_is_valid_and_stable(self):
+        # SHA-256 of empty input starts with e3b0 c442 98fc.
+        self.assertEqual(app.settings_version(b""), "58288.50242.39164")
+        for data in (b"", b"a", b"b"):
+            self.assertTrue(all(part <= 65535 for part in app.version_key(app.settings_version(data))))
+
+    def test_settings_fingerprint_follows_content(self):
+        self.archive("1.0.0")
+        path = self.mods / "mod-settings.dat"
+        path.write_bytes(b"one")
+        first = app.discover(self.mods)[-1]
+        self.assertEqual(app.discover(self.mods)[-1].label, first.label)
+        path.write_bytes(b"two")
+        self.assertNotEqual(app.discover(self.mods)[-1].label, first.label)
+        with self.assertRaisesRegex(ValueError, "changed while syncing"):
+            app.prepare_mod(first, self.root / "out")
 
     def test_pinned_version(self):
         self.archive("1.2.0")
@@ -169,9 +188,23 @@ class PlanningTests(unittest.TestCase):
     def test_upload_before_prune(self):
         self.assertEqual([a for a, _ in app.plan([self.local], [{**self.remote, "text": "Old 0.1.0"}], True)], ["upload", "delete"])
 
-    def test_settings_always_refreshed(self):
-        mod = app.Mod("mod-settings.dat", "3.14.15", "mod-settings.dat", Path("unused"))
-        remote = [{**self.remote, "text": mod.label}, {**self.remote, "id": 8, "text": mod.label}]
+    def settings(self, data=b"settings"):
+        return app.Mod("mod-settings.dat", app.settings_version(data), "mod-settings.dat", Path("unused"))
+
+    def test_unchanged_settings_are_skipped(self):
+        mod = self.settings()
+        current = {**self.remote, "text": mod.label}
+        stale = {**self.remote, "id": 9, "text": self.settings(b"old").label}
+        self.assertEqual(app.plan([mod], [current]), [])
+        self.assertEqual(app.plan([mod], [current, stale]), [("delete", stale)])
+        self.assertEqual(app.plan([mod], [current], refresh=True), [("upload", mod), ("delete", current)])
+        disabled = {**current, "enabled": False}
+        self.assertEqual(app.plan([mod], [disabled]), [("enable", disabled)])
+
+    def test_changed_settings_replace_all_old_copies(self):
+        mod = self.settings()
+        remote = [{**self.remote, "text": "mod-settings.dat 3.14.15"},
+                  {**self.remote, "id": 8, "text": self.settings(b"old").label}]
         remote[1]["enabled"] = False
         old = {"id": 1, "text": "Old 1.0.0", "enabled": True}
         for prune, retire in ((False, "disable"), (True, "delete")):
@@ -186,7 +219,8 @@ class PlanningTests(unittest.TestCase):
 
 class LazySyncTests(unittest.IsolatedAsyncioTestCase):
     async def run_sync(self, *, apply=True, refresh=False, matched=True, enabled=True,
-                       settings=False, fail_upload=False, keep_assets=False, lifecycle="idle", prune=False):
+                       settings=False, fail_upload=False, keep_assets=False, lifecycle="idle", prune=False,
+                       settings_current=False):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source = root / "example_1.0.0.zip"
@@ -197,8 +231,10 @@ class LazySyncTests(unittest.IsolatedAsyncioTestCase):
             if settings:
                 path = root / "mod-settings.dat"
                 path.write_bytes(b"settings")
-                mods.append(app.Mod("mod-settings.dat", "3.14.15", "mod-settings.dat", path))
+                mods.append(app.Mod("mod-settings.dat", app.settings_version(b"settings"), "mod-settings.dat", path))
             remote = [{"id": i, "text": m.label, "enabled": enabled} for i, m in enumerate(mods)] if matched else []
+            if settings and matched and not settings_current:
+                remote[-1]["text"] = "mod-settings.dat 3.14.15"
             client = AsyncMock()
             client.__aenter__.return_value = client
             client.mods, client.failure, client.lifecycle = remote, None, lifecycle
@@ -266,6 +302,10 @@ class LazySyncTests(unittest.IsolatedAsyncioTestCase):
         prepared, _, uploads = await self.run_sync(refresh=True, keep_assets=True)
         self.assertEqual(prepared, 1)
         self.assertIn("example_1.0.0/icon.png", uploads[0][1])
+
+    async def test_current_settings_need_no_upload(self):
+        self.assertEqual(await self.run_sync(settings=True, settings_current=True), (0, 0, []))
+        self.assertIn("already synchronized", self.output)
 
     async def test_only_settings_prepared_when_mod_matches(self):
         prepared, _, uploads = await self.run_sync(settings=True)
