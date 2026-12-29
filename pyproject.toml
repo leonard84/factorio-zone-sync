@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,6 +7,8 @@ name = "factorio-zone-sync"
 version = "0.1.0"
 description = "Prepare and synchronize local mods with Factorio Zone"
 requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
 dependencies = ["websockets>=14,<17"]
 
 [project.scripts]

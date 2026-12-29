@@ -176,3 +176,7 @@ a fresh login and checked against the local selection.
 
 Archives are rewritten and uploaded in small blocks, so large mods and saves do not
 need much memory.
+
+## License
+
+[MIT](LICENSE)
