@@ -438,6 +438,64 @@ class SaveTests(unittest.TestCase):
         self.assertIn("different size", err)
         self.assertNotIn("uploaded", out)
 
+    def pick(self, function, answers, *args, **options):
+        """Return (result or error message, printed output)."""
+        with patch("builtins.input", side_effect=answers), patch("sys.stdout", io.StringIO()) as out:
+            try:
+                result = function(*args, **options)
+            except (ValueError, RuntimeError) as error:
+                result = str(error)
+        return result, out.getvalue()
+
+    def test_pick_slot_only_accepts_empty_slots(self):
+        result, out = self.pick(app.pick_slot, ["", "x", "9", "1", "2"], self.labels, {"slot2"})
+        self.assertEqual(result, "slot2")
+        self.assertIn("slot 1 (2.1.28, 2.0MB) is not empty", out)
+        self.assertEqual(out.count("Enter one of"), 3)
+        self.assertEqual(self.pick(app.pick_slot, ["q"], self.labels, {"slot2"})[0], "Cancelled")
+        self.assertIn("No empty slot", self.pick(app.pick_slot, [], self.labels, set())[0])
+
+    def test_pick_save_sorts_by_recency_and_pages(self):
+        folder = self.root / "saves"
+        folder.mkdir()
+        for day, name in ((3, "newest"), (1, "oldest"), (2, "middle")):
+            path = folder / f"{name}.zip"
+            path.write_bytes(b"")
+            time = datetime(2026, 12, day, 18, 5).timestamp()
+            os.utime(path, (time, time))
+        result, out = self.pick(app.pick_save, ["1"], folder)
+        self.assertEqual(result.name, "newest.zip")
+        self.assertLess(out.index("2026-12-03 18:05"), out.index("2026-12-02 18:05"))
+        self.assertLess(out.index("middle"), out.index("oldest"))
+        # Entries that are not shown yet cannot be chosen.
+        result, out = self.pick(app.pick_save, ["3", "0", "m", "3"], folder, page=2)
+        self.assertEqual(result.name, "oldest.zip")
+        self.assertEqual((out.count("Enter one of"), out.count("newest\n")), (2, 1))
+        self.assertIn("No saves", self.pick(app.pick_save, [], self.root / "none")[0])
+
+    def test_upload_without_arguments_uses_pickers(self):
+        async def slots(args, token):
+            return self.labels, {"slot2"}
+
+        with patch.object(app, "fetch_slots", slots), patch("sys.stdin", Mock(isatty=lambda: True)):
+            with patch("builtins.input", side_effect=["2", "1"]):
+                code, out, err = self.upload()
+            self.assertEqual((code, err), (0, ""))
+            self.assertLess(out.index("Save slots"), out.index("newest first"))
+            self.request.assert_called_once_with("/api/save/upload", {"save": "slot2"}, self.save)
+            with patch("builtins.input", side_effect=["2"]):
+                self.assertEqual(self.upload("My Save")[0], 0)
+            self.request.assert_called_once()
+            with patch("builtins.input", side_effect=["2", "q"]):
+                self.assertIn("Cancelled", self.upload()[2])
+            self.request.assert_not_called()
+
+    def test_pickers_need_a_terminal(self):
+        with patch("sys.stdin", Mock(isatty=lambda: False)):
+            self.assertIn("Specify a save and a slot", self.upload()[2])
+        # The Windows null device claims to be a terminal.
+        self.assertIn("No input available", self.pick(app.pick_slot, EOFError, self.labels, {"slot2"})[0])
+
     def backup(self, slot="1", content=None, size=None, lifecycle="idle", name="../My: Save.zip"):
         """Return (exit code, stderr, files in the output directory)."""
         content = self.save.read_bytes() if content is None else content

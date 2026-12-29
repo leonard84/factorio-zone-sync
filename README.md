@@ -84,6 +84,9 @@ uv run factorio-zone-sync prepare --keep-assets --output .\full-mods
 # List the save slots
 uv run factorio-zone-sync saves
 
+# Choose an empty slot and a local save from lists, then upload
+uv run factorio-zone-sync upload-save
+
 # Upload a save by name (or path) to slot 4
 uv run factorio-zone-sync upload-save 'My Save' 4
 
@@ -91,7 +94,9 @@ uv run factorio-zone-sync upload-save 'My Save' 4
 uv run factorio-zone-sync backup-save 4
 ```
 
-`upload-save` uploads immediately; there is no preview. Like the website, it only
+Without arguments, `upload-save` asks for a slot, then lists local saves with the most
+recently modified first. With only a save, it asks for the slot. Enter `q` to cancel.
+It uploads immediately after the last choice; there is no preview. Like the website, it only
 accepts empty slots, so it never overwrites a save. To reuse an occupied slot, delete
 its save on the website first. Stop the server before uploading. Saves must be under
 96 MiB, or 256 MiB for accounts that donated. The result is verified through a fresh

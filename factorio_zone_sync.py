@@ -398,11 +398,68 @@ def slot_id(value):
     return f"slot{match[1]}"
 
 
-async def list_saves(args, token):
+async def fetch_slots(args, token):
+    """Return every slot label by ID, and the IDs of empty slots."""
     async with Client(token, args.timeout) as client:
         await client.wait(lambda: client.saves is not None)
-        for label in client.saves.values():
-            print(label)
+        return client.saves, {slot for slot in client.saves if slot_is_empty(client, slot)}
+
+
+def slot_is_empty(client, slot):
+    return slot not in client.slots and "empty" in client.saves[slot].lower()
+
+
+def ask(prompt):
+    try:
+        answer = input(prompt).strip()
+    except EOFError:
+        raise RuntimeError("No input available; specify a save and a slot") from None
+    if answer.lower() == "q":
+        raise RuntimeError("Cancelled")
+    return answer
+
+
+def pick_slot(labels, empty):
+    if not empty:
+        raise ValueError("No empty slot; delete a save on the website first")
+    print("Save slots:")
+    for label in labels.values():
+        print(f"  {label}")
+    while True:
+        try:
+            slot = slot_id(ask("Upload to empty slot number (q to cancel): "))
+        except argparse.ArgumentTypeError:
+            slot = None
+        if slot in empty:
+            return slot
+        print(f"{labels[slot]} is not empty." if slot in labels else "Enter one of the slot numbers above.")
+
+
+def pick_save(folder, page=15):
+    """Let the user choose a local save, most recently modified first."""
+    entries = [(path, path.stat()) for path in folder.glob("*.zip")]
+    if not entries:
+        raise ValueError(f"No saves found in {folder}")
+    entries.sort(key=lambda entry: entry[1].st_mtime, reverse=True)
+    print(f"Saves in {folder}, newest first:")
+    shown = 0
+    while True:
+        for number, (path, stat) in enumerate(entries[shown:shown + page], shown + 1):
+            print(f"  {number:3}  {datetime.fromtimestamp(stat.st_mtime):%Y-%m-%d %H:%M}  {stat.st_size / 1048576:6.1f} MiB  {path.stem}")
+        shown = min(shown + page, len(entries))
+        more = f", m for {len(entries) - shown} more" if shown < len(entries) else ""
+        while True:
+            answer = ask(f"Save number (q to cancel{more}): ")
+            if more and answer.lower() == "m":
+                break
+            if re.fullmatch(r"[0-9]+", answer) and 1 <= int(answer) <= shown:
+                return entries[int(answer) - 1][0]
+            print("Enter one of the numbers above.")
+
+
+async def list_saves(args, token):
+    for label in (await fetch_slots(args, token))[0].values():
+        print(label)
 
 
 async def upload_save(args, path, token):
@@ -412,7 +469,7 @@ async def upload_save(args, path, token):
         if args.slot not in client.saves:
             raise ValueError(f"Unknown slot; available: {', '.join(client.saves)}")
         # Like the website, only upload to empty slots so no save is overwritten.
-        if args.slot in client.slots or "empty" not in client.saves[args.slot].lower():
+        if not slot_is_empty(client, args.slot):
             raise ValueError(f"Slot is not empty: {client.saves[args.slot]}. Choose another slot or delete the save on the website")
         limit = LIMIT if client.donated else SAVE_LIMIT
         if size >= limit:
@@ -536,8 +593,8 @@ def main(argv=None):
     sub.add_parser("logout", help="Remove the stored userToken")
     saves = sub.add_parser("saves", help="List save slots")
     upload = sub.add_parser("upload-save", help="Upload a local save to an empty slot")
-    upload.add_argument("save", help="Save name in the saves directory, or a path to a save ZIP")
-    upload.add_argument("slot", type=slot_id, help="Slot number, such as 4")
+    upload.add_argument("save", nargs="?", help="Save name in the saves directory, or a path to a save ZIP (default: choose from a list)")
+    upload.add_argument("slot", nargs="?", type=slot_id, help="Slot number, such as 4 (default: choose from a list)")
     upload.add_argument("--saves-dir", type=Path, default=default_mods().parent / "saves")
     backup = sub.add_parser("backup-save", help="Download a slot to a timestamped local file")
     backup.add_argument("slot", type=slot_id, help="Slot number, such as 4")
@@ -573,11 +630,19 @@ def main(argv=None):
         else:
             if args.timeout <= 0:
                 raise ValueError("--timeout must be positive")
-            save = find_save(args.save, args.saves_dir) if args.command == "upload-save" else None
+            if args.command == "upload-save":
+                if args.slot is None and not sys.stdin.isatty():
+                    raise ValueError("Specify a save and a slot when not running in a terminal")
+                save = find_save(args.save, args.saves_dir) if args.save else None
             token = os.environ.get("FACTORIO_ZONE_USER_TOKEN", "").strip() or load_token() or prompt_token()
             if args.command == "saves":
                 asyncio.run(list_saves(args, token))
             elif args.command == "upload-save":
+                # Prompt between sessions, so none is held open while waiting for input.
+                if args.slot is None:
+                    args.slot = pick_slot(*asyncio.run(fetch_slots(args, token)))
+                if save is None:
+                    save = find_save(pick_save(args.saves_dir), args.saves_dir)
                 asyncio.run(upload_save(args, save, token))
             elif args.command == "backup-save":
                 asyncio.run(backup_save(args, token))
