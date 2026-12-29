@@ -84,7 +84,7 @@ uv run factorio-zone-sync prepare --keep-assets --output .\full-mods
 # List the save slots
 uv run factorio-zone-sync saves
 
-# Choose an empty slot and a local save from lists, then upload
+# Choose a slot and a local save from lists, then upload
 uv run factorio-zone-sync upload-save
 
 # Upload a save by name (or path) to slot 4
@@ -96,9 +96,15 @@ uv run factorio-zone-sync backup-save 4
 
 Without arguments, `upload-save` asks for a slot, then lists local saves with the most
 recently modified first. With only a save, it asks for the slot. Enter `q` to cancel.
-It uploads immediately after the last choice; there is no preview. Like the website, it only
-accepts empty slots, so it never overwrites a save. To reuse an occupied slot, delete
-its save on the website first. Stop the server before uploading. Saves must be under
+It uploads immediately after the last choice; there is no preview.
+
+If the slot is occupied, it asks before replacing the save: `y` deletes the old save
+permanently and uploads the new one, `b` backs up the old save first (like
+`backup-save`, into the saves directory), and anything else cancels. The site cannot
+overwrite a save directly, so if the upload fails after the deletion, the slot stays
+empty until you upload again. Without a terminal, occupied slots are refused.
+
+Stop the server before uploading. Saves must be under
 96 MiB, or 256 MiB for accounts that donated. The result is verified through a fresh
 login. Names are looked up in the `saves` directory next to the default mods
 directory; use `--saves-dir` to choose another.
@@ -153,9 +159,9 @@ After changing dependencies in `pyproject.toml`, run `uv lock` and commit
 versions. Build distribution archives with `uv build`.
 
 Tests cover ZIP preparation, selection, plans, and a simulated WebSocket session.
-Login, listing, mod and save uploads, save downloads, disabling, and deleting have
+Login, listing, mod and save uploads, save downloads and replacement, disabling, and deleting have
 been used against the live service. Whether a server still loads startup settings uploaded with a fingerprint
-version has not been verified. If an upload is rejected, the CLI stops
+version has not been verified. If a mod upload is rejected, sync stops
 without disabling or deleting existing copies.
 The API is inferred from the bundled frontend and may change. Keep other browser
 sessions from modifying mods during a sync. Each upload waits for a

@@ -384,26 +384,93 @@ class SaveTests(unittest.TestCase):
             archive.writestr("My Save/level.dat0", b"data")
         self.labels = {"slot1": "slot 1 (2.1.28, 2.0MB)", "slot2": "slot 2 (empty)"}
 
-    def upload(self, *argv, lifecycle="idle", size=None, donated=False):
-        """Return (exit code, stdout, stderr, first client)."""
-        size = self.save.stat().st_size if size is None else size
+    def upload(self, *argv, lifecycle="idle", size=None, donated=False, answers=None, fail=None, on_answer=None):
+        """Run against a simulated service; answers=None means no terminal.
 
-        def client(saves, slots):
-            result = app.Client("test", timeout=0.05)
-            result.saves, result.slots, result.lifecycle, result.donated = saves, slots, lifecycle, donated
+        Return (exit code, stdout, stderr)."""
+        labels, slots = dict(self.labels), {"slot1": {"name": "old.zip", "size": self.save.stat().st_size}}
+
+        def request(endpoint, fields, file=None):
+            slot = fields["save"]
+            if endpoint == fail:
+                raise RuntimeError("Request failed")
+            if endpoint == "/api/save/delete":
+                del slots[slot]
+                labels[slot] = f"slot {slot[4:]} (empty)"
+            else:
+                self.assertNotIn(slot, slots)
+                slots[slot] = {"size": self.save.stat().st_size if size is None else size}
+                labels[slot] = f"slot {slot[4:]} (2.1.28, 0.1MB)"
+
+        def client(token, timeout):
+            result = real_client(token, 0.05)
+            result.saves, result.slots, result.lifecycle, result.donated = dict(labels), dict(slots), lifecycle, donated
+            result.request = self.request
+            result.download = lambda slot, file: file.write(self.save.read_bytes())
             return result
 
-        before = client(self.labels, {"slot1": {"size": 1}})
-        after = client({**self.labels, "slot2": "slot 2 (2.1.28, 0.1MB)"}, {"slot1": {"size": 1}, "slot2": {"size": size}})
-        self.request = before.request = Mock(return_value={"statusCode": 200})
+        def answer(prompt):
+            if on_answer:
+                on_answer(slots)
+            return remaining.pop(0)
+
+        real_client, remaining = app.Client, list(answers or [])
+        self.request = Mock(side_effect=request)
         # Patch the class before replacing it, so no test connects to the live service.
         with patch.object(app.Client, "__aenter__", lambda self: asyncio.sleep(0, self)), \
                 patch.object(app.Client, "__aexit__", lambda self, *args: asyncio.sleep(0)), \
-                patch.object(app, "Client", side_effect=[before, after]), \
+                patch.object(app, "Client", client), \
+                patch("sys.stdin", Mock(isatty=lambda: answers is not None)), \
+                patch("builtins.input", side_effect=answer), \
                 patch.dict("os.environ", {"FACTORIO_ZONE_USER_TOKEN": "test"}), \
                 patch("sys.stdout", io.StringIO()) as out, patch("sys.stderr", io.StringIO()) as err:
             code = app.main(["upload-save", *argv, "--saves-dir", str(self.root)])
+        self.assertEqual(remaining, [])
         return code, out.getvalue(), err.getvalue()
+
+    def endpoints(self):
+        return [call.args[0] for call in self.request.call_args_list]
+
+    def test_replace_after_confirmation(self):
+        code, out, err = self.upload("My Save", "1", answers=["y"])
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("slot 1 (2.1.28, 2.0MB) is not empty", out)
+        self.assertEqual(self.endpoints(), ["/api/save/delete", "/api/save/upload"])
+        self.assertEqual(list(self.root.glob("old_*.zip")), [])
+
+    def test_replace_with_backup(self):
+        self.assertEqual(self.upload("My Save", "1", answers=["b"])[0], 0)
+        self.assertEqual(self.endpoints(), ["/api/save/delete", "/api/save/upload"])
+        backup, = self.root.glob("old_*.zip")
+        self.assertEqual(backup.read_bytes(), self.save.read_bytes())
+
+    def test_failed_backup_prevents_replacement(self):
+        with patch.object(app, "backup_save", side_effect=RuntimeError("Backup failed")):
+            self.assertIn("Backup failed", self.upload("My Save", "1", answers=["b"])[2])
+        self.request.assert_not_called()
+
+    def test_replace_defaults_to_cancel(self):
+        for answer in ("", "n", "q", "1"):
+            with self.subTest(answer=answer):
+                self.assertIn("Cancelled", self.upload("My Save", "1", answers=[answer])[2])
+                self.request.assert_not_called()
+
+    def test_replace_checks_before_deleting(self):
+        with patch.object(app, "SAVE_LIMIT", 10):
+            self.assertIn("save limit", self.upload("My Save", "1", answers=["y"])[2])
+        self.request.assert_not_called()
+        self.assertIn("must be idle", self.upload("My Save", "1", answers=["y"], lifecycle="running")[2])
+        self.request.assert_not_called()
+        changed = lambda slots: slots.update(slot1={"name": "newer.zip", "size": 9})
+        self.assertIn("nothing was deleted", self.upload("My Save", "1", answers=["y"], on_answer=changed)[2])
+        self.request.assert_not_called()
+
+    def test_failed_replacement_reports_deleted_save(self):
+        code, _, err = self.upload("My Save", "1", answers=["y"], fail="/api/save/upload")
+        self.assertEqual(code, 1)
+        self.assertIn("was deleted, but the upload was not confirmed", err)
+        code, _, err = self.upload("My Save", "1", answers=["y"], fail="/api/save/delete")
+        self.assertEqual((code, err), (1, "Error: Request failed\n"))
 
     def test_upload_to_empty_slot(self):
         for name, slot in (("My Save", "2"), ("My Save.zip", "slot2"), (str(self.save), "2")):
@@ -447,13 +514,11 @@ class SaveTests(unittest.TestCase):
                 result = str(error)
         return result, out.getvalue()
 
-    def test_pick_slot_only_accepts_empty_slots(self):
-        result, out = self.pick(app.pick_slot, ["", "x", "9", "1", "2"], self.labels, {"slot2"})
+    def test_pick_slot(self):
+        result, out = self.pick(app.pick_slot, ["", "x", "9", "2"], self.labels)
         self.assertEqual(result, "slot2")
-        self.assertIn("slot 1 (2.1.28, 2.0MB) is not empty", out)
         self.assertEqual(out.count("Enter one of"), 3)
-        self.assertEqual(self.pick(app.pick_slot, ["q"], self.labels, {"slot2"})[0], "Cancelled")
-        self.assertIn("No empty slot", self.pick(app.pick_slot, [], self.labels, set())[0])
+        self.assertEqual(self.pick(app.pick_slot, ["q"], self.labels)[0], "Cancelled")
 
     def test_pick_save_sorts_by_recency_and_pages(self):
         folder = self.root / "saves"
@@ -474,27 +539,20 @@ class SaveTests(unittest.TestCase):
         self.assertIn("No saves", self.pick(app.pick_save, [], self.root / "none")[0])
 
     def test_upload_without_arguments_uses_pickers(self):
-        async def slots(args, token):
-            return self.labels, {"slot2"}
-
-        with patch.object(app, "fetch_slots", slots), patch("sys.stdin", Mock(isatty=lambda: True)):
-            with patch("builtins.input", side_effect=["2", "1"]):
-                code, out, err = self.upload()
-            self.assertEqual((code, err), (0, ""))
-            self.assertLess(out.index("Save slots"), out.index("newest first"))
-            self.request.assert_called_once_with("/api/save/upload", {"save": "slot2"}, self.save)
-            with patch("builtins.input", side_effect=["2"]):
-                self.assertEqual(self.upload("My Save")[0], 0)
-            self.request.assert_called_once()
-            with patch("builtins.input", side_effect=["2", "q"]):
-                self.assertIn("Cancelled", self.upload()[2])
-            self.request.assert_not_called()
+        code, out, err = self.upload(answers=["2", "1"])
+        self.assertEqual((code, err), (0, ""))
+        self.assertLess(out.index("Save slots"), out.index("newest first"))
+        self.request.assert_called_once_with("/api/save/upload", {"save": "slot2"}, self.save)
+        self.assertEqual(self.upload("My Save", answers=["2"])[0], 0)
+        self.assertEqual(self.upload(answers=["1", "1", "y"])[0], 0)
+        self.assertEqual(self.endpoints(), ["/api/save/delete", "/api/save/upload"])
+        self.assertIn("Cancelled", self.upload(answers=["2", "q"])[2])
+        self.request.assert_not_called()
 
     def test_pickers_need_a_terminal(self):
-        with patch("sys.stdin", Mock(isatty=lambda: False)):
-            self.assertIn("Specify a save and a slot", self.upload()[2])
+        self.assertIn("Specify a save and a slot", self.upload()[2])
         # The Windows null device claims to be a terminal.
-        self.assertIn("No input available", self.pick(app.pick_slot, EOFError, self.labels, {"slot2"})[0])
+        self.assertIn("No input available", self.pick(app.pick_slot, EOFError, self.labels)[0])
 
     def backup(self, slot="1", content=None, size=None, lifecycle="idle", name="../My: Save.zip"):
         """Return (exit code, stderr, files in the output directory)."""
