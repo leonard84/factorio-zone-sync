@@ -5,8 +5,10 @@ import argparse
 import asyncio
 import ctypes
 from dataclasses import dataclass
+from datetime import datetime
 import getpass
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -22,6 +24,7 @@ import zipfile
 
 BASE = "https://factorio.zone"
 LIMIT = 268435456
+SAVE_LIMIT = 100663296  # Accounts that donated may upload saves up to LIMIT.
 BUILTINS = {"base", "space-age", "quality", "elevated-rails", "recycler"}
 STRIPPED = {".png", ".jpg", ".jpeg", ".wav", ".ogg"}
 SETTINGS = "mod-settings.dat"
@@ -157,6 +160,9 @@ class Client:
         self.token, self.timeout = token, timeout
         self.secret = None
         self.mods = None
+        self.saves = None  # Slot labels, including empty slots
+        self.slots = {}  # Details of occupied slots
+        self.donated = False
         self.lifecycle = None
         self.condition = asyncio.Condition()
         self.generation = 0
@@ -175,8 +181,9 @@ class Client:
             body = b""
             for key, value in fields.items():
                 body += f'--{boundary}\r\nContent-Disposition: form-data; name="{key}"\r\n\r\n{value}\r\n'.encode()
-            # A neutral filename avoids header injection from local filenames.
-            body += f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="mod.zip"\r\nContent-Type: application/zip\r\n\r\n'.encode()
+            # A neutral or sanitized filename avoids header injection from local filenames.
+            filename = "mod.zip" if endpoint == "/api/mod/upload" else re.sub(r"[^A-Za-z0-9._-]", "_", file.name)
+            body += f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{filename}"\r\nContent-Type: application/zip\r\n\r\n'.encode()
             body += file.read_bytes() + f"\r\n--{boundary}--\r\n".encode()
             content_type = f"multipart/form-data; boundary={boundary}"
         request = urllib.request.Request(BASE + endpoint, body, {"Content-Type": content_type})
@@ -191,6 +198,18 @@ class Client:
             raise RuntimeError(f"{endpoint}: request rejected")
         return result
 
+    def download(self, slot, target):
+        """Write the save in a slot to target, an open binary file."""
+        body = urllib.parse.urlencode({"save": slot, "visitSecret": self.secret}).encode()
+        request = urllib.request.Request(BASE + "/api/save/download", body, {"Content-Type": "application/x-www-form-urlencoded"})
+        try:
+            with urllib.request.build_opener(NoRedirect).open(request, timeout=self.timeout) as response:
+                shutil.copyfileobj(response, target)
+        except urllib.error.HTTPError as error:
+            raise RuntimeError(f"/api/save/download: HTTP {error.code}") from None
+        except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException):
+            raise RuntimeError("/api/save/download: connection failed") from None
+
     async def receive(self):
         try:
             async for raw in self.socket:
@@ -202,6 +221,12 @@ class Client:
                     elif kind == "mods":
                         self.mods = message["mods"]
                         self.generation += 1
+                    elif kind == "options" and message["name"] == "saves":
+                        self.saves = message["options"]
+                    elif kind == "slot":
+                        self.slots[message["slot"]] = message
+                    elif kind == "donated":
+                        self.donated = True
                     elif kind in {"idle", "starting", "running", "stopping"}:
                         self.lifecycle = kind
                     elif kind in {"reconnect", "reload", "error"}:
@@ -254,10 +279,10 @@ class Client:
 
     async def mutate(self, endpoint, fields, file=None):
         if self.failure or self.lifecycle != "idle":
-            raise RuntimeError("Server must be idle before changing mods")
+            raise RuntimeError("Server must be idle before changing mods or saves")
         before = self.generation
         await asyncio.to_thread(self.request, endpoint, fields, file)
-        if file is not None:
+        if endpoint == "/api/mod/upload":
             await self.wait(lambda: self.generation > before)
         # The service sends no mod list after toggles, so rely on its success
         # response. synchronize() verifies the result with a fresh login.
@@ -348,6 +373,95 @@ async def apply_actions(args, client, actions, counts):
             print(f"{STATUS[action]} {action}d {item['text']}")
 
 
+def check_save(path):
+    if not zipfile.is_zipfile(path):
+        raise ValueError(f"Not a ZIP archive: {path}")
+    with zipfile.ZipFile(path) as archive:
+        if not any(re.fullmatch(r"[^/]+/level\.dat\d*", name) for name in archive.namelist()):
+            raise ValueError(f"Not a Factorio save: {path}")
+
+
+def find_save(value, folder):
+    """Resolve a path, or a save name with or without .zip, and check that it is a save."""
+    candidates = [Path(value), folder / value, folder / f"{value}.zip"]
+    path = next((p for p in candidates if p.is_file()), None)
+    if path is None:
+        raise ValueError(f"Save not found: {value} (looked in {folder})")
+    check_save(path)
+    return path
+
+
+def slot_id(value):
+    match = re.fullmatch(r"(?:slot)?([1-9]\d*)", value.lower())
+    if not match:
+        raise argparse.ArgumentTypeError("expected a slot number such as 4")
+    return f"slot{match[1]}"
+
+
+async def list_saves(args, token):
+    async with Client(token, args.timeout) as client:
+        await client.wait(lambda: client.saves is not None)
+        for label in client.saves.values():
+            print(label)
+
+
+async def upload_save(args, path, token):
+    size = path.stat().st_size
+    async with Client(token, args.timeout) as client:
+        await client.wait(lambda: client.saves is not None)
+        if args.slot not in client.saves:
+            raise ValueError(f"Unknown slot; available: {', '.join(client.saves)}")
+        # Like the website, only upload to empty slots so no save is overwritten.
+        if args.slot in client.slots or "empty" not in client.saves[args.slot].lower():
+            raise ValueError(f"Slot is not empty: {client.saves[args.slot]}. Choose another slot or delete the save on the website")
+        limit = LIMIT if client.donated else SAVE_LIMIT
+        if size >= limit:
+            raise ValueError(f"{path.name} exceeds the site's save limit (must be under {limit // 1048576} MiB)")
+        print(f"Uploading {path} ({size:,} bytes) to {args.slot}...")
+        await client.mutate("/api/save/upload", {"save": args.slot}, path)
+    async with Client(token, args.timeout) as fresh:
+        await fresh.wait(lambda: args.slot in fresh.slots and fresh.saves is not None)
+        if fresh.slots[args.slot].get("size") != size:
+            raise RuntimeError(f"The site reports a different size for {args.slot}; check the save on the website")
+        print(f"📦 uploaded {path.name} to {fresh.saves[args.slot]}")
+
+
+def backup_name(name, slot, now):
+    # The name comes from the site, so keep only characters that are safe in a filename.
+    stem = re.sub(r"[^\w .()-]", "_", re.sub(r"\.zip$", "", str(name or ""), flags=re.IGNORECASE)).strip(" .")
+    return f"{stem or slot}_{now:%Y%m%d-%H%M%S}.zip"
+
+
+async def backup_save(args, token):
+    async with Client(token, args.timeout) as client:
+        await client.wait(lambda: client.saves is not None)
+        if args.slot not in client.saves:
+            raise ValueError(f"Unknown slot; available: {', '.join(client.saves)}")
+        if args.slot not in client.slots:
+            raise ValueError(f"Nothing to back up: {client.saves[args.slot]}")
+        if client.lifecycle != "idle":
+            raise RuntimeError("Server must be idle before downloading a save")
+        info = client.slots[args.slot]
+        target = args.output / backup_name(info.get("name"), args.slot, datetime.now())
+        if target.exists():
+            raise ValueError(f"Refusing to overwrite {target}")
+        args.output.mkdir(parents=True, exist_ok=True)
+        print(f"Downloading {client.saves[args.slot]}...")
+        # Only a complete, checked download gets the final name.
+        partial = target.with_suffix(".part")
+        try:
+            with partial.open("xb") as file:
+                await asyncio.to_thread(client.download, args.slot, file)
+            size = partial.stat().st_size
+            if size != info.get("size"):
+                raise RuntimeError(f"Incomplete download: got {size:,} bytes, expected {info.get('size')}")
+            check_save(partial)
+            partial.rename(target)
+        finally:
+            partial.unlink(missing_ok=True)
+        print(f"💾 saved {target} ({size:,} bytes)")
+
+
 def default_mods():
     if sys.platform == "win32":
         return Path(os.environ.get("APPDATA", Path.home() / "AppData/Roaming")) / "Factorio/mods"
@@ -420,6 +534,16 @@ def main(argv=None):
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("login", help="Store the userToken encrypted for the current Windows user (DPAPI)")
     sub.add_parser("logout", help="Remove the stored userToken")
+    saves = sub.add_parser("saves", help="List save slots")
+    upload = sub.add_parser("upload-save", help="Upload a local save to an empty slot")
+    upload.add_argument("save", help="Save name in the saves directory, or a path to a save ZIP")
+    upload.add_argument("slot", type=slot_id, help="Slot number, such as 4")
+    upload.add_argument("--saves-dir", type=Path, default=default_mods().parent / "saves")
+    backup = sub.add_parser("backup-save", help="Download a slot to a timestamped local file")
+    backup.add_argument("slot", type=slot_id, help="Slot number, such as 4")
+    backup.add_argument("--output", type=Path, default=default_mods().parent / "saves", help="Target directory (default: Factorio's saves)")
+    for child in (saves, upload, backup):
+        child.add_argument("--timeout", type=float, default=60)
     for command in ("prepare", "list", "sync"):
         child = sub.add_parser(command)
         if command != "list":
@@ -449,9 +573,17 @@ def main(argv=None):
         else:
             if args.timeout <= 0:
                 raise ValueError("--timeout must be positive")
+            save = find_save(args.save, args.saves_dir) if args.command == "upload-save" else None
             token = os.environ.get("FACTORIO_ZONE_USER_TOKEN", "").strip() or load_token() or prompt_token()
-            mods = discover(args.mods_dir) if args.command == "sync" else []
-            asyncio.run(synchronize(args, mods, token))
+            if args.command == "saves":
+                asyncio.run(list_saves(args, token))
+            elif args.command == "upload-save":
+                asyncio.run(upload_save(args, save, token))
+            elif args.command == "backup-save":
+                asyncio.run(backup_save(args, token))
+            else:
+                mods = discover(args.mods_dir) if args.command == "sync" else []
+                asyncio.run(synchronize(args, mods, token))
     except (Exception, KeyboardInterrupt) as error:
         # Never print arbitrary network exceptions: they can contain credentials.
         message = str(error) if isinstance(error, (ValueError, RuntimeError)) else type(error).__name__

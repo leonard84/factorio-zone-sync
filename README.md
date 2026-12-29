@@ -78,6 +78,32 @@ uv run factorio-zone-sync prepare --output .\out
 uv run factorio-zone-sync prepare --keep-assets --output .\full-mods
 ```
 
+### Saves
+
+```powershell
+# List the save slots
+uv run factorio-zone-sync saves
+
+# Upload a save by name (or path) to slot 4
+uv run factorio-zone-sync upload-save 'My Save' 4
+
+# Back up slot 4 to a local file with a timestamp in its name
+uv run factorio-zone-sync backup-save 4
+```
+
+`upload-save` uploads immediately; there is no preview. Like the website, it only
+accepts empty slots, so it never overwrites a save. To reuse an occupied slot, delete
+its save on the website first. Stop the server before uploading. Saves must be under
+96 MiB, or 256 MiB for accounts that donated. The result is verified through a fresh
+login. Names are looked up in the `saves` directory next to the default mods
+directory; use `--saves-dir` to choose another.
+
+`backup-save` downloads the slot to `<name>_<YYYYMMDD-HHMMSS>.zip`, using the name
+shown by the site and the local time of the download. Files go to the same `saves`
+directory, so Factorio can load them; use `--output` to choose another. The slot is
+left unchanged, existing files are never overwritten, and the size and content are
+checked before the file gets its final name. Stop the server before downloading.
+
 The default mods directory is `%APPDATA%\Factorio\mods` on Windows,
 `~/Library/Application Support/factorio/mods` on macOS, and `~/.factorio/mods`
 on Linux. `--timeout` sets the network/event timeout in seconds (default 60).
@@ -122,8 +148,8 @@ After changing dependencies in `pyproject.toml`, run `uv lock` and commit
 versions. Build distribution archives with `uv build`.
 
 Tests cover ZIP preparation, selection, plans, and a simulated WebSocket session.
-Login, listing, uploads, disabling, and deleting have been used against the live
-service. Whether a server still loads startup settings uploaded with a fingerprint
+Login, listing, mod and save uploads, save downloads, disabling, and deleting have
+been used against the live service. Whether a server still loads startup settings uploaded with a fingerprint
 version has not been verified. If an upload is rejected, the CLI stops
 without disabling or deleting existing copies.
 The API is inferred from the bundled frontend and may change. Keep other browser

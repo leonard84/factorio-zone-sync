@@ -1,4 +1,5 @@
 import asyncio
+from datetime import datetime
 import io
 import json
 import os
@@ -7,7 +8,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 import zipfile
 
 import factorio_zone_sync as app
@@ -373,6 +374,121 @@ class LazySyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.run_sync(matched=False, lifecycle="running"), (0, 0, []))
 
 
+class SaveTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.save = self.root / "My Save.zip"
+        with zipfile.ZipFile(self.save, "w") as archive:
+            archive.writestr("My Save/level.dat0", b"data")
+        self.labels = {"slot1": "slot 1 (2.1.28, 2.0MB)", "slot2": "slot 2 (empty)"}
+
+    def upload(self, *argv, lifecycle="idle", size=None, donated=False):
+        """Return (exit code, stdout, stderr, first client)."""
+        size = self.save.stat().st_size if size is None else size
+
+        def client(saves, slots):
+            result = app.Client("test", timeout=0.05)
+            result.saves, result.slots, result.lifecycle, result.donated = saves, slots, lifecycle, donated
+            return result
+
+        before = client(self.labels, {"slot1": {"size": 1}})
+        after = client({**self.labels, "slot2": "slot 2 (2.1.28, 0.1MB)"}, {"slot1": {"size": 1}, "slot2": {"size": size}})
+        self.request = before.request = Mock(return_value={"statusCode": 200})
+        # Patch the class before replacing it, so no test connects to the live service.
+        with patch.object(app.Client, "__aenter__", lambda self: asyncio.sleep(0, self)), \
+                patch.object(app.Client, "__aexit__", lambda self, *args: asyncio.sleep(0)), \
+                patch.object(app, "Client", side_effect=[before, after]), \
+                patch.dict("os.environ", {"FACTORIO_ZONE_USER_TOKEN": "test"}), \
+                patch("sys.stdout", io.StringIO()) as out, patch("sys.stderr", io.StringIO()) as err:
+            code = app.main(["upload-save", *argv, "--saves-dir", str(self.root)])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_upload_to_empty_slot(self):
+        for name, slot in (("My Save", "2"), ("My Save.zip", "slot2"), (str(self.save), "2")):
+            with self.subTest(name=name):
+                code, out, err = self.upload(name, slot)
+                self.assertEqual((code, err), (0, ""))
+                self.assertIn("uploaded My Save.zip to slot 2 (2.1.28", out)
+                self.request.assert_called_once_with("/api/save/upload", {"save": "slot2"}, self.save)
+
+    def test_rejected_uploads_send_nothing(self):
+        for argv, options, message in (
+            (("My Save", "1"), {}, "not empty"),
+            (("My Save", "7"), {}, "Unknown slot"),
+            (("missing", "2"), {}, "Save not found"),
+            (("My Save", "2"), {"lifecycle": "running"}, "must be idle"),
+        ):
+            with self.subTest(message=message):
+                code, _, err = self.upload(*argv, **options)
+                self.assertEqual(code, 1)
+                self.assertIn(message, err)
+                self.request.assert_not_called()
+
+    def test_size_limit_depends_on_donation(self):
+        with patch.object(app, "SAVE_LIMIT", 10):
+            self.assertIn("save limit", self.upload("My Save", "2")[2])
+            self.request.assert_not_called()
+            self.assertEqual(self.upload("My Save", "2", donated=True)[0], 0)
+
+    def test_unverified_upload_fails(self):
+        code, out, err = self.upload("My Save", "2", size=5)
+        self.assertEqual(code, 1)
+        self.assertIn("different size", err)
+        self.assertNotIn("uploaded", out)
+
+    def backup(self, slot="1", content=None, size=None, lifecycle="idle", name="../My: Save.zip"):
+        """Return (exit code, stderr, files in the output directory)."""
+        content = self.save.read_bytes() if content is None else content
+        client = app.Client("test", timeout=0.05)
+        client.saves, client.lifecycle = self.labels, lifecycle
+        client.slots = {"slot1": {"name": name, "size": len(content) if size is None else size}}
+        client.download = Mock(side_effect=lambda slot, file: file.write(content))
+        self.download = client.download
+        output = self.root / "backups"
+        with patch.object(app.Client, "__aenter__", lambda self: asyncio.sleep(0, self)), \
+                patch.object(app.Client, "__aexit__", lambda self, *args: asyncio.sleep(0)), \
+                patch.object(app, "Client", return_value=client), \
+                patch.object(app, "datetime", Mock(now=lambda: datetime(2026, 12, 29, 18, 5, 9))), \
+                patch.dict("os.environ", {"FACTORIO_ZONE_USER_TOKEN": "test"}), \
+                patch("sys.stdout", io.StringIO()), patch("sys.stderr", io.StringIO()) as err:
+            code = app.main(["backup-save", slot, "--output", str(output)])
+        return code, err.getvalue(), sorted(p.name for p in output.glob("*"))
+
+    def test_backup_has_timestamp_and_never_overwrites(self):
+        name = "_My_ Save_20261229-180509.zip"
+        self.assertEqual(self.backup(), (0, "", [name]))
+        self.assertEqual((self.root / "backups" / name).read_bytes(), self.save.read_bytes())
+        code, err, files = self.backup(content=b"other")
+        self.assertEqual((code, files), (1, [name]))
+        self.assertIn("overwrite", err)
+        self.download.assert_not_called()
+
+    def test_backup_without_name_uses_slot(self):
+        self.assertEqual(self.backup(name=None)[2], ["slot1_20261229-180509.zip"])
+
+    def test_failed_backup_leaves_no_file(self):
+        for options, message in (
+            ({"size": 5}, "Incomplete download"),
+            ({"content": b'{"statusCode":500}'}, "Not a ZIP"),
+            ({"slot": "2"}, "Nothing to back up"),
+            ({"slot": "7"}, "Unknown slot"),
+            ({"lifecycle": "running"}, "must be idle"),
+        ):
+            with self.subTest(message=message):
+                code, err, files = self.backup(**options)
+                self.assertEqual((code, files), (1, []))
+                self.assertIn(message, err)
+
+    def test_only_factorio_saves_are_accepted(self):
+        with zipfile.ZipFile(self.root / "mod.zip", "w") as archive:
+            archive.writestr("mod/info.json", "{}")
+        (self.root / "text.zip").write_text("no archive")
+        self.assertIn("Not a Factorio save", self.upload("mod", "2")[2])
+        self.assertIn("Not a ZIP", self.upload("text", "2")[2])
+
+
 class ProtocolTests(unittest.IsolatedAsyncioTestCase):
     def test_http_form_and_upload(self):
         requests = []
@@ -390,6 +506,14 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                 archive = Path(directory) / "example.zip"
                 archive.write_bytes(b"zip-content")
                 client.request("/api/mod/upload", {}, archive)
+                save = Path(directory) / "My Säve.zip"
+                save.write_bytes(b"save-content")
+                client.request("/api/save/upload", {"save": "slot4"}, save)
+            downloaded = io.BytesIO()
+            client.download("slot4", downloaded)
+        self.assertEqual(downloaded.getvalue(), b'{"statusCode":200}')
+        self.assertTrue(requests[3].full_url.endswith("/api/save/download"))
+        self.assertEqual(app.urllib.parse.parse_qs(requests[3].data.decode()), {"save": ["slot4"], "visitSecret": [client.secret]})
         form = app.urllib.parse.parse_qs(requests[0].data.decode())
         self.assertEqual(form["visitSecret"], [client.secret])
         self.assertEqual(form["enabled"], ["false"])
@@ -397,6 +521,8 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(b'name="size"\r\n\r\n11\r\n', requests[1].data)
         self.assertIn(b'name="file"; filename="mod.zip"', requests[1].data)
         self.assertIn(b"zip-content", requests[1].data)
+        self.assertIn(b'name="save"\r\n\r\nslot4\r\n', requests[2].data)
+        self.assertIn(b'filename="My_S_ve.zip"', requests[2].data)
 
     async def test_login_snapshot_and_mutation(self):
         class Socket:
@@ -425,6 +551,10 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
         def request(endpoint, fields, file=None):
             calls.append((endpoint, fields))
             if endpoint.endswith("login"):
+                for message in ({"type": "slot", "slot": "slot1", "size": 5},
+                                {"type": "options", "name": "saves", "options": {"slot1": "slot 1"}},
+                                {"type": "options", "name": "regions", "options": {}}):
+                    loop.call_soon_threadsafe(socket.queue.put_nowait, json.dumps(message))
                 loop.call_soon_threadsafe(socket.queue.put_nowait, '{"type":"idle"}')
                 mods = [{"id": 1, "text": "A", "enabled": True}, {"id": 2, "text": "B", "enabled": True}]
                 loop.call_soon_threadsafe(socket.queue.put_nowait, json.dumps({"type": "mods", "mods": mods}))
@@ -439,6 +569,7 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
         with patch.dict("sys.modules", {"websockets.asyncio.client": module}), patch.object(client, "request", request):
             async with client:
                 self.assertEqual(client.secret, "test-secret")
+                self.assertEqual((client.saves, client.slots["slot1"]["size"]), ({"slot1": "slot 1"}, 5))
                 self.assertEqual([m["enabled"] for m in client.mods], [True, True])
                 await client.mutate("/api/mod/toggle", {"modId": 1, "enabled": "false"})
                 self.assertEqual([m["enabled"] for m in client.mods], [False, True])
