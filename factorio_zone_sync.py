@@ -94,7 +94,8 @@ def prepare_mod(mod, output, strip=True):
     """Prepare one upload from its original ZIP or startup settings file."""
     output.mkdir(parents=True, exist_ok=True)
     settings = mod.name == SETTINGS
-    target = output / ("mod-settings.zip" if settings else mod.path.name)
+    # The site keeps the uploaded filename, and Factorio only loads <name>_<version>.zip.
+    target = output / ("mod-settings.zip" if settings else f"{mod.name}_{mod.version}.zip")
     if target.resolve() == mod.path.resolve() or target.exists():
         raise ValueError(f"Refusing to overwrite {target}")
     if settings:
@@ -196,8 +197,11 @@ class Client:
             head = b""
             for key, value in fields.items():
                 head += f'--{boundary}\r\nContent-Disposition: form-data; name="{key}"\r\n\r\n{value}\r\n'.encode()
-            # A neutral or sanitized filename avoids header injection from local filenames.
-            filename = "mod.zip" if endpoint == "/api/mod/upload" else re.sub(r"[^A-Za-z0-9._-]", "_", file.name)
+            if endpoint == "/api/mod/upload":
+                # Factorio needs the exact name, so only escape what could break the header, as browsers do.
+                filename = file.name.replace('"', "%22").replace("\r", "%0D").replace("\n", "%0A")
+            else:
+                filename = re.sub(r"[^A-Za-z0-9._-]", "_", file.name)
             head += f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{filename}"\r\nContent-Type: application/zip\r\n\r\n'.encode()
             tail = f"\r\n--{boundary}--\r\n".encode()
             return self.send(endpoint, upload_body(head, source, size, tail), {

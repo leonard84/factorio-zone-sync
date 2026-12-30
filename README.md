@@ -202,6 +202,9 @@ in seconds (default 60). Uploads may take longer in total while data keeps flowi
 - Supports ZIP mods; an enabled unpacked mod without a matching ZIP is reported
   as missing. Base and bundled DLC mods are excluded from uploads. Select DLC
   options on the website: the frontend sends those separately when starting a server.
+- Uploads each mod as `<name>_<version>.zip`, the only filename Factorio accepts. Earlier
+  versions of this tool sent `mod.zip`, so servers failed to start with "Filename of mod
+  … doesn't match the expected …". To repair such uploads, run `sync --refresh --apply` once.
 - Strips PNG/JPG/JPEG/WAV/OGG files and `.git` entries to reduce the upload size.
   Original files remain untouched. `--keep-assets` preserves all archive entries.
 - Packages `mod-settings.dat`, if present, as a mod with generated metadata. Its version

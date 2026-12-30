@@ -97,6 +97,12 @@ class PreparationTests(unittest.TestCase):
         with zipfile.ZipFile(mods[0].path) as archive:
             self.assertEqual(len(archive.namelist()), 6)
 
+    def test_prepared_filename_follows_metadata(self):
+        # The server rejects a mod whose filename is not exactly <name>_<version>.zip.
+        source = self.archive("1.0.0")
+        source.rename(self.mods / "example_1.0.0 (1).zip")
+        self.assertEqual(app.prepare(self.mods, self.root / "out")[0].path.name, "example_1.0.0.zip")
+
     def test_no_overwrite(self):
         self.archive("1.0.0")
         with self.assertRaisesRegex(ValueError, "overwrite"):
@@ -304,6 +310,7 @@ class LazySyncTests(unittest.IsolatedAsyncioTestCase):
         prepared, temporary, uploads = await self.run_sync(matched=False)
         self.assertEqual((prepared, temporary), (1, 1))
         self.assertEqual(uploads[0][1], ["example_1.0.0/info.json"])
+        self.assertEqual(uploads[0][0].name, "example_1.0.0.zip")
         self.assertIn("📦 uploaded Example 1.0.0", self.output)
         self.assertIn("remote mods: 1 | active mods: 1 | uploaded: 1 | changes: 0", self.output)
 
@@ -661,7 +668,7 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
         with patch("urllib.request.build_opener", return_value=Opener()):
             client.request("/api/mod/toggle", {"modId": 1, "enabled": "false"})
             with tempfile.TemporaryDirectory() as directory:
-                archive = Path(directory) / "example.zip"
+                archive = Path(directory) / "Some Mod_0.3.11.zip"
                 archive.write_bytes(b"zip-content")
                 client.request("/api/mod/upload", {}, archive)
                 save = Path(directory) / "My Säve.zip"
@@ -677,7 +684,7 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(form["enabled"], ["false"])
         self.assertNotIn(b"not-sent-on-mutations", requests[1].data)
         self.assertIn(b'name="size"\r\n\r\n11\r\n', requests[1].data)
-        self.assertIn(b'name="file"; filename="mod.zip"', requests[1].data)
+        self.assertIn(b'name="file"; filename="Some Mod_0.3.11.zip"', requests[1].data)
         self.assertIn(b"zip-content", requests[1].data)
         self.assertIn(b'name="save"\r\n\r\nslot4\r\n', requests[2].data)
         self.assertIn(b'filename="My_S_ve.zip"', requests[2].data)
